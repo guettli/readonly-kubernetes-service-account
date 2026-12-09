@@ -42,7 +42,7 @@ func newFakeCluster(t *testing.T, groupVersions ...string) (*fake.Clientset, *fa
 func addGroupVersion(fakeDiscovery *fakediscovery.FakeDiscovery, groupVersion string) {
 	fakeDiscovery.Resources = append(fakeDiscovery.Resources, &metav1.APIResourceList{
 		GroupVersion: groupVersion,
-		APIResources: []metav1.APIResource{{Name: "things"}},
+		APIResources: []metav1.APIResource{{Name: "things", Verbs: []string{"get", "list", "watch"}}},
 	})
 }
 
@@ -88,6 +88,9 @@ func TestSyncFillsEmptyClusterRole(t *testing.T) {
 	if want := []string{"apps"}; !slices.Equal(rules[1].APIGroups, want) {
 		t.Fatalf("non-core groups = %v, want %v", rules[1].APIGroups, want)
 	}
+	if want := []string{"things"}; !slices.Equal(rules[1].Resources, want) {
+		t.Fatalf("resources of apps = %v, want %v", rules[1].Resources, want)
+	}
 
 	changed, err = syncer.sync(context.Background())
 	if err != nil {
@@ -118,8 +121,66 @@ func TestSyncAddsNewAPIGroup(t *testing.T) {
 		t.Fatal("sync() changed = false, want true after a new API group appeared")
 	}
 	rules := clusterRoleRules(t, clientset)
-	if want := []string{"apps", "example.com"}; !slices.Equal(rules[1].APIGroups, want) {
-		t.Fatalf("non-core groups = %v, want %v", rules[1].APIGroups, want)
+	if len(rules) != 3 || !slices.Equal(rules[2].APIGroups, []string{"example.com"}) {
+		t.Fatalf("want a third rule for example.com, got %+v", rules)
+	}
+}
+
+func TestNonCoreRulesLeaveOutDangerousResources(t *testing.T) {
+	t.Parallel()
+
+	_, fakeDiscovery := newFakeCluster(t)
+	read := []string{"get", "list", "watch"}
+	fakeDiscovery.Resources = append(fakeDiscovery.Resources,
+		&metav1.APIResourceList{
+			GroupVersion: "subresources.kubevirt.io/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "virtualmachineinstances/console", Verbs: []string{"get"}},
+				{Name: "virtualmachineinstances/vnc", Verbs: []string{"get"}},
+				{Name: "virtualmachineinstances/guestosinfo", Verbs: []string{"get"}},
+			},
+		},
+		&metav1.APIResourceList{
+			GroupVersion: "example.com/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "secrets", Verbs: read},
+				{Name: "widgets", Verbs: read},
+				{Name: "widgets/exec", Verbs: []string{"get"}},
+				{Name: "reviews", Verbs: []string{"create"}},
+			},
+		},
+		&metav1.APIResourceList{
+			GroupVersion: "example.com/v2",
+			APIResources: []metav1.APIResource{{Name: "gadgets", Verbs: read}},
+		},
+	)
+
+	var warnings []string
+	rules, err := nonCoreRules(context.Background(), fakeDiscovery, func(message string) {
+		warnings = append(warnings, message)
+	})
+	if err != nil {
+		t.Fatalf("nonCoreRules() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	want := []rbacv1.PolicyRule{
+		{APIGroups: []string{"example.com"}, Resources: []string{"gadgets", "widgets"}, Verbs: read},
+		{
+			APIGroups: []string{"subresources.kubevirt.io"},
+			Resources: []string{"virtualmachineinstances/guestosinfo"}, Verbs: read,
+		},
+	}
+	if len(rules) != len(want) {
+		t.Fatalf("got %+v, want %+v", rules, want)
+	}
+	for i := range want {
+		if !slices.Equal(rules[i].APIGroups, want[i].APIGroups) ||
+			!slices.Equal(rules[i].Resources, want[i].Resources) ||
+			!slices.Equal(rules[i].Verbs, want[i].Verbs) {
+			t.Fatalf("rule %d = %+v, want %+v", i, rules[i], want[i])
+		}
 	}
 }
 

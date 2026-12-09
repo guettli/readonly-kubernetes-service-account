@@ -1,0 +1,44 @@
+version: 2
+
+project_name: readonly-kubernetes-service-account
+
+builds:
+  - env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X main.version={{ .Tag }}
+
+# The container image for the controller (deploy/install.yaml), built with ko.
+kos:
+  - repositories:
+      - ghcr.io/guettli/readonly-kubernetes-service-account
+    tags:
+      - "{{ .Tag }}"
+      - latest
+    bare: true
+    base_image: cgr.dev/chainguard/static
+    platforms: [linux/amd64, linux/arm64]
+    ldflags:
+      - -s -w -X main.version={{ .Tag }}
+    labels:
+      org.opencontainers.image.source: https://github.com/guettli/readonly-kubernetes-service-account
+      org.opencontainers.image.licenses: Apache-2.0
+    sbom: none
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github-native

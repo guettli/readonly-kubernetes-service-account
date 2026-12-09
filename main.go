@@ -24,6 +24,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
@@ -165,7 +166,7 @@ func runYAML(ctx context.Context, opts options, stdout io.Writer) error {
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
-	rules, err := buildReadonlyRules(ctx, discoveryClient)
+	rules, err := buildReadonlyRules(ctx, discoveryClient, stderrWarner(os.Stderr))
 	if err != nil {
 		return err
 	}
@@ -276,7 +277,7 @@ func loadClientConfig() (*rest.Config, clientcmd.ClientConfig, error) {
 // applyResources creates or updates the ServiceAccount, the ClusterRole and the
 // ClusterRoleBinding in the cluster.
 func applyResources(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, stderr io.Writer) error {
-	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()))
+	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()), stderrWarner(stderr))
 	if err != nil {
 		return err
 	}
@@ -313,24 +314,15 @@ func applyServiceAccount(ctx context.Context, clientset kubernetes.Interface, sa
 }
 
 func applyClusterRole(ctx context.Context, clientset kubernetes.Interface, role *rbacv1.ClusterRole, stderr io.Writer) error {
-	existing, err := clientset.RbacV1().ClusterRoles().Get(ctx, role.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		if _, err := clientset.RbacV1().ClusterRoles().Create(ctx, role, metav1.CreateOptions{}); err != nil {
-			return fmt.Errorf("create cluster role %s: %w", role.Name, err)
-		}
-		_, _ = fmt.Fprintf(stderr, "created ClusterRole %s\n", role.Name)
-		return nil
-	}
+	// Server-side apply with the field manager of the controller: when the controller
+	// runs in the cluster, both own the rules together and do not fight.
+	config := clusterRoleApplyConfig(role.Name, role.Rules)
+	_, err := clientset.RbacV1().ClusterRoles().Apply(ctx, config,
+		metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
 	if err != nil {
-		return fmt.Errorf("get cluster role %s: %w", role.Name, err)
+		return fmt.Errorf("apply cluster role %s: %w", role.Name, err)
 	}
-
-	// The rules depend on the API groups of the cluster, so they can change over time.
-	existing.Rules = role.Rules
-	if _, err := clientset.RbacV1().ClusterRoles().Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("update cluster role %s: %w", role.Name, err)
-	}
-	_, _ = fmt.Fprintf(stderr, "updated ClusterRole %s\n", role.Name)
+	_, _ = fmt.Fprintf(stderr, "applied ClusterRole %s\n", role.Name)
 	return nil
 }
 
@@ -625,9 +617,10 @@ func yamlUsageText(cmd *cobra.Command) string {
 	return fmt.Sprintf(`Usage: %s %s [flags] <sa-name>
 Prints the YAML for a service account which can read all resources, except secrets:
 a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
-The SA gets access to all core resources (except secrets), and all non-core API groups.
-Exec, attach, portforward and proxy are left out, because they would give access to
-the inside of a pod, and that includes the secrets the pod uses.
+The SA gets access to all core resources (except secrets), and to the resources of all
+non-core API groups. Exec, attach, portforward and proxy are left out, because they
+would give access to the inside of a pod, and that includes the secrets the pod uses.
+For the same reason console, vnc, ssh and usbredir (KubeVirt) are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s
@@ -913,21 +906,27 @@ func renderResources(resources clusterResources, argsComment string) ([]byte, er
 	return buf.Bytes(), nil
 }
 
+// stderrWarner prints warnings of the discovery.
+func stderrWarner(stderr io.Writer) func(string) {
+	return func(message string) {
+		_, _ = fmt.Fprintln(stderr, "warning: "+message)
+	}
+}
+
 // apiDiscoverer is the part of the discovery client which this tool needs.
 type apiDiscoverer interface {
-	discovery.ServerGroupsInterfaceWithContext
 	discovery.ServerResourcesInterfaceWithContext
 }
 
 // buildReadonlyRules discovers the API resources of the cluster and returns the rules of
 // the ClusterRole.
-func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer) ([]rbacv1.PolicyRule, error) {
+func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) ([]rbacv1.PolicyRule, error) {
 	coreResources, err := coreResourceNames(ctx, discoveryClient)
 	if err != nil {
 		return nil, err
 	}
 
-	groups, err := nonCoreGroups(ctx, discoveryClient)
+	groupRules, err := nonCoreRules(ctx, discoveryClient, warn)
 	if err != nil {
 		return nil, err
 	}
@@ -936,19 +935,14 @@ func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer) ([]r
 		{
 			APIGroups: []string{""},
 			Resources: coreResources,
-			Verbs:     []string{"get", "list", "watch"},
+			Verbs:     readVerbs(),
 		},
 	}
+	return append(rules, groupRules...), nil
+}
 
-	if len(groups) > 0 {
-		rules = append(rules, rbacv1.PolicyRule{
-			APIGroups: groups,
-			Resources: []string{"*"},
-			Verbs:     []string{"get", "list", "watch"},
-		})
-	}
-
-	return rules, nil
+func readVerbs() []string {
+	return []string{"get", "list", "watch"}
 }
 
 func coreResourceNames(ctx context.Context, discoveryClient apiDiscoverer) ([]string, error) {
@@ -974,21 +968,98 @@ func coreResourceNames(ctx context.Context, discoveryClient apiDiscoverer) ([]st
 	return names, nil
 }
 
-func nonCoreGroups(ctx context.Context, discoveryClient apiDiscoverer) ([]string, error) {
-	groups, err := discoveryClient.ServerGroupsWithContext(ctx)
+// excludedSubresources are subresources of non-core groups which "get" would open,
+// although they are not a read: like pods/exec, they give access to the inside of a
+// workload. For example KubeVirt serves virtualmachineinstances/console and /vnc via
+// "get". "token" would create credentials.
+var excludedSubresources = map[string]bool{
+	"attach":      true,
+	"console":     true,
+	"exec":        true,
+	"portforward": true,
+	"proxy":       true,
+	"ssh":         true,
+	"token":       true,
+	"usbredir":    true,
+	"vnc":         true,
+}
+
+// isReadableGroupResource reports whether a resource of a non-core group belongs into
+// the ClusterRole: it supports a read verb, it is not called secrets, and it is not one
+// of the excludedSubresources.
+func isReadableGroupResource(resource *metav1.APIResource) bool {
+	name, subresource, _ := strings.Cut(resource.Name, "/")
+	if name == "secrets" || excludedSubresources[subresource] {
+		return false
+	}
+	for _, verb := range resource.Verbs {
+		if verb == "get" || verb == "list" || verb == "watch" {
+			return true
+		}
+	}
+	return false
+}
+
+// nonCoreRules returns one rule per non-core API group, with the readable resources of
+// all versions of the group. Listing the resources (not "*") keeps subresources like
+// virtualmachineinstances/console out. When an aggregated API does not answer, its group
+// is left out, and warn says so.
+func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) ([]rbacv1.PolicyRule, error) {
+	_, resourceLists, err := discoveryClient.ServerGroupsAndResourcesWithContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("discover api groups: %w", err)
+		var groupErr *discovery.ErrGroupDiscoveryFailed
+		if !errors.As(err, &groupErr) {
+			return nil, fmt.Errorf("discover api resources: %w", err)
+		}
+		failed := make([]string, 0, len(groupErr.Groups))
+		for groupVersion, groupVersionErr := range groupErr.Groups {
+			failed = append(failed, fmt.Sprintf("%s (%v)", groupVersion, groupVersionErr))
+		}
+		sort.Strings(failed)
+		for _, message := range failed {
+			warn("discovery failed, the group is left out: " + message)
+		}
 	}
 
-	names := make([]string, 0, len(groups.Groups))
-	for i := range groups.Groups {
-		group := &groups.Groups[i]
-		if group.Name == "" {
+	resourcesByGroup := map[string]map[string]bool{}
+	for _, resourceList := range resourceLists {
+		groupVersion, err := schema.ParseGroupVersion(resourceList.GroupVersion)
+		if err != nil {
+			return nil, fmt.Errorf("parse group version %q: %w", resourceList.GroupVersion, err)
+		}
+		if groupVersion.Group == "" {
 			continue
 		}
-		names = append(names, group.Name)
+		for i := range resourceList.APIResources {
+			resource := &resourceList.APIResources[i]
+			if !isReadableGroupResource(resource) {
+				continue
+			}
+			if resourcesByGroup[groupVersion.Group] == nil {
+				resourcesByGroup[groupVersion.Group] = map[string]bool{}
+			}
+			resourcesByGroup[groupVersion.Group][resource.Name] = true
+		}
 	}
 
-	sort.Strings(names)
-	return names, nil
+	groups := make([]string, 0, len(resourcesByGroup))
+	for group := range resourcesByGroup {
+		groups = append(groups, group)
+	}
+	sort.Strings(groups)
+
+	rules := make([]rbacv1.PolicyRule, 0, len(groups))
+	for _, group := range groups {
+		resources := make([]string, 0, len(resourcesByGroup[group]))
+		for resource := range resourcesByGroup[group] {
+			resources = append(resources, resource)
+		}
+		sort.Strings(resources)
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups: []string{group},
+			Resources: resources,
+			Verbs:     readVerbs(),
+		})
+	}
+	return rules, nil
 }

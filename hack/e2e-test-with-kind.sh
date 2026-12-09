@@ -121,8 +121,8 @@ sed "s#ghcr.io/guettli/readonly-kubernetes-service-account:latest#$image#" "$rep
 kubectl -n "$controller_namespace" rollout status deployment/controller --timeout=120s
 wait_for "the controller filled the ClusterRole" role_has_group apps
 
-# The output of the yaml command contains the same ClusterRole, with rules. kubectl and the
-# controller must not fight about them.
+# The SA and the binding for the checks below. The output of the yaml command contains the
+# ClusterRole too, with the rules of now.
 kubectl apply -f "$actual_file"
 
 echo "Adding a CRD with the new API group $crd_group"
@@ -154,6 +154,10 @@ if kubectl auth can-i list secrets --as="$sa_user" >/dev/null 2>&1; then
 	echo "error: the service account can list secrets" >&2
 	exit 1
 fi
+
+echo "Applying the old YAML again: it lacks $crd_group, the controller must add it back"
+kubectl apply -f "$actual_file"
+wait_for "the controller restored $crd_group" role_has_group "$crd_group"
 
 echo "Deleting the CRD"
 kubectl delete crd "widgets.$crd_group"

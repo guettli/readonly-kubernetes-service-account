@@ -35,9 +35,10 @@ const (
 	// syncKey is the only item in the work queue: every event leads to the same work.
 	syncKey = "sync"
 
-	// debounceDelay collects the events of a burst (for example a Helm chart which
-	// installs ten CRDs) into one sync.
-	debounceDelay = 2 * time.Second
+	// throttleDelay collects the events of a burst (for example a Helm chart which
+	// installs ten CRDs) into one sync. The first event of a burst starts the timer, and
+	// a CRD sends another event when it becomes Established, so nothing gets lost.
+	throttleDelay = 2 * time.Second
 
 	// The retry delays after a failed sync.
 	retryBaseDelay = time.Second
@@ -77,7 +78,8 @@ type roleSyncer struct {
 // sync discovers the API resources of the cluster and updates the rules of the
 // ClusterRole when they differ. It reports whether it changed the ClusterRole.
 func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
-	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(s.clientset.Discovery()))
+	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(s.clientset.Discovery()),
+		func(message string) { s.logger.Warn("discovery problem", "detail", message) })
 	if err != nil {
 		return false, err
 	}
@@ -95,7 +97,10 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	_, err = s.clientset.RbacV1().ClusterRoles().Apply(ctx, clusterRoleApplyConfig(s.roleName, rules),
+	// The resourceVersion makes the apply fail, instead of creating the ClusterRole
+	// again, when somebody deleted it since the Get. The retry then reports the error.
+	config := clusterRoleApplyConfig(s.roleName, rules).WithResourceVersion(existing.ResourceVersion)
+	_, err = s.clientset.RbacV1().ClusterRoles().Apply(ctx, config,
 		metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
 	if err != nil {
 		return false, fmt.Errorf("apply rules of cluster role %s: %w", s.roleName, err)
@@ -107,9 +112,11 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// clusterRoleApplyConfig contains only the rules: the controller owns nothing else.
+// clusterRoleApplyConfig contains the rules and the created-by annotation: the field
+// manager owns nothing else. The controller and "kubeconfig --apply" use the same
+// config, so neither removes a field of the other.
 func clusterRoleApplyConfig(name string, rules []rbacv1.PolicyRule) *rbacv1ac.ClusterRoleApplyConfiguration {
-	config := rbacv1ac.ClusterRole(name)
+	config := rbacv1ac.ClusterRole(name).WithAnnotations(objectMeta(name, "").Annotations)
 	for i := range rules {
 		rule := &rules[i]
 		ruleConfig := rbacv1ac.PolicyRule().
@@ -184,7 +191,7 @@ func runController(ctx context.Context, opts controllerOptions, logger *slog.Log
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](retryBaseDelay, retryMaxDelay))
 	defer queue.ShutDown()
 
-	enqueue := func(any) { queue.AddAfter(syncKey, debounceDelay) }
+	enqueue := func(any) { queue.AddAfter(syncKey, throttleDelay) }
 	handler := cache.ResourceEventHandlerFuncs{
 		AddFunc:    enqueue,
 		UpdateFunc: func(_, newObj any) { enqueue(newObj) },
@@ -257,6 +264,8 @@ func processNext(ctx context.Context, queue workqueue.TypedRateLimitingInterface
 		if ctx.Err() != nil {
 			return false
 		}
+		// Not ready while the ClusterRole may be outdated.
+		ready.Store(false)
 		logger.Error("sync failed, will retry", "error", err, "failures", queue.NumRequeues(key)+1)
 		queue.AddRateLimited(key)
 		return true
@@ -268,7 +277,7 @@ func processNext(ctx context.Context, queue workqueue.TypedRateLimitingInterface
 	return true
 }
 
-// startHealthServer serves /healthz (the process runs) and /readyz (the first sync
+// startHealthServer serves /healthz (the process runs) and /readyz (the last sync
 // succeeded).
 func startHealthServer(ctx context.Context, addr string, ready *atomic.Bool, logger *slog.Logger) error {
 	mux := http.NewServeMux()
@@ -277,7 +286,7 @@ func startHealthServer(ctx context.Context, addr string, ready *atomic.Bool, log
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !ready.Load() {
-			http.Error(w, "first sync has not succeeded yet", http.StatusServiceUnavailable)
+			http.Error(w, "the last sync failed, or there was none yet", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = fmt.Fprintln(w, "ok")

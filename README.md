@@ -56,17 +56,18 @@ kubectl apply -f ro-sa.yaml
 The command connects to your cluster to see which API groups and resources exist, but it
 changes nothing there. Up to version v0.0.3 you called the tool without the `yaml` word.
 
-The rules are a snapshot: they contain the API groups which exist now. Read on to see why
-the `controller` command exists.
+The rules are a snapshot: they list the API groups and resources which exist now. Read on
+to see why the `controller` command exists.
 
 <!-- yaml-usage:start -->
 ```text
 Usage: readonly-kubernetes-service-account yaml [flags] <sa-name>
 Prints the YAML for a service account which can read all resources, except secrets:
 a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
-The SA gets access to all core resources (except secrets), and all non-core API groups.
-Exec, attach, portforward and proxy are left out, because they would give access to
-the inside of a pod, and that includes the secrets the pod uses.
+The SA gets access to all core resources (except secrets), and to the resources of all
+non-core API groups. Exec, attach, portforward and proxy are left out, because they
+would give access to the inside of a pod, and that includes the secrets the pod uses.
+For the same reason console, vnc, ssh and usbredir (KubeVirt) are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
@@ -156,8 +157,8 @@ Examples:
 ## The controller command
 
 The `yaml` and `kubeconfig` commands write the rules of the ClusterRole once. The rules
-list the API groups of the cluster. When somebody installs a CRD with a new API group
-later, for example with a Helm chart, the service account cannot read it.
+list the API groups and resources of the cluster. When somebody installs a CRD later, for
+example with a Helm chart, the service account cannot read it.
 
 The `controller` command fixes that. It watches CustomResourceDefinitions and
 APIServices. After each change it asks the API server again which resources exist, and
@@ -178,11 +179,14 @@ with the `kubeconfig` or the `yaml` command.
 
 How it works together with other tools:
 
-* The controller owns only the `rules` of the ClusterRole (server-side apply with the field
-  manager `readonly-kubernetes-service-account`). GitOps tools like Flux or Argo CD can
-  apply `install.yaml`: it contains the ClusterRole without rules, so they do not fight
-  with the controller. Do not put the output of the `yaml` command into git together with
-  the controller, because then two tools own the rules.
+* The controller owns only the `rules` and the `created-by` annotation of the ClusterRole
+  (server-side apply with the field manager `readonly-kubernetes-service-account`).
+  `kubeconfig --apply` uses the same field manager, so the two do not fight.
+* GitOps tools like Flux or Argo CD can apply `install.yaml`: it contains the ClusterRole
+  without rules, so they do not fight with the controller. Do not put the output of the
+  `yaml` command into git together with the controller. Its rules are a snapshot: each
+  time the GitOps tool applies them, the controller has to fix them again, and for a
+  moment the service account cannot read new resources.
 * The controller does not create the ClusterRole. It may change only this one
   ClusterRole, so it has no permission to create ClusterRoles.
 * Kubernetes lets nobody grant permissions which they do not have themselves. The
@@ -267,6 +271,13 @@ but they are not: with `get pods/exec` you can run commands in any pod, and from
 pod you can read its environment variables, its mounted secrets and its service account
 token. A "readonly" account which can do that can read your secrets, so this tool leaves
 those permissions out.
+
+The same is true for some APIs which are not part of Kubernetes. For example KubeVirt
+opens the console and the VNC screen of a virtual machine with `get`. So the ClusterRole
+does not say "all resources" (`*`) for an API group. It lists the resources of each group,
+and leaves out subresources named `exec`, `attach`, `portforward`, `proxy`, `console`,
+`vnc`, `ssh`, `usbredir` and `token`, and resources named `secrets`. A resource which
+supports none of `get`, `list` and `watch` is left out, too.
 
 If you want to check the permissions yourself, use the `--subresource` form. The short
 form is misleading: `kubectl auth can-i get pods/exec` answers yes, although exec is

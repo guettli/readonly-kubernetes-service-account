@@ -4,3 +4,4 @@
 /*.yaml
 /readonly-kubernetes-service-account
 /dist
+!/.goreleaser.yaml
