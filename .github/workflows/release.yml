@@ -1,0 +1,131 @@
+name: Release
+
+# Every commit on main that passed CI and changes the program is released: it gets the
+# next patch version. GoReleaser builds the binaries and the container image, and the
+# release gets install.yaml with the image tag of the release. A v* tag pushed by hand
+# (for a minor or major version) is released as it is.
+#
+# After CI, not next to it: a tag must never point at a commit whose CI failed.
+#
+# Tag and release happen in this one job: a tag pushed with GITHUB_TOKEN does not
+# trigger other workflows.
+#
+# GitHub makes a new container package private. After the first release, set
+# ghcr.io/guettli/readonly-kubernetes-service-account to public once (package settings),
+# or nobody else can pull the image of install.yaml.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  # One group, so two runs never build the same release. A pending run that a later
+  # one replaces costs nothing: the later run releases a newer commit, which contains
+  # the older one.
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'push' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # The commit CI tested, not whatever main points to now.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          install_args: go goreleaser
+      - name: Tag the commit unless it is released already
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          versions() { git tag --list 'v*' "$@" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V; }
+          tag=$(versions --points-at HEAD | tail -n1)
+          # install.yaml is the last step: without it, the release is not done yet, and a
+          # rerun of this workflow finishes it.
+          assets=""
+          if [ -n "$tag" ]; then
+            assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          fi
+          if [ -n "$tag" ] && grep -qx install.yaml <<<"$assets"; then
+            echo "$tag is released already"
+            echo "release=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$tag" ]; then
+            latest=$(versions | tail -n1)
+            latest=${latest:-v0.0.0}
+            # CI runs finish out of order: never release an older commit after a newer
+            # one, or @latest would roll users back.
+            if [ "$latest" != v0.0.0 ] && git merge-base --is-ancestor HEAD "$latest"; then
+              echo "Already contained in $latest"
+              echo "release=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Nothing for users changed (docs, CI, repo tooling, tests): no release.
+            # The very first release has nothing to compare with.
+            # No pipe into grep -q: with pipefail, git may fail with SIGPIPE.
+            changed=""
+            if [ "$latest" != v0.0.0 ]; then
+              changed=$(git diff --name-only "$latest" HEAD)
+            fi
+            if [ "$latest" != v0.0.0 ] && {
+              [ -z "$changed" ] || ! grep -qvE '(^[^/]+\.md$|^\.github/|^hack/|^mise\.(toml|lock)$|^prek\.toml$|^\.golangci\.yml$|^\.gitignore$|^LICENSE$|_test\.go$)' <<<"$changed"
+            }; then
+              echo "No user-facing change since $latest"
+              echo "release=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$latest" = v0.0.0 ]; then
+              tag=v0.1.0
+            else
+              IFS=. read -r major minor patch <<<"${latest#v}"
+              tag="v${major}.${minor}.$((patch + 1))"
+            fi
+            git tag "$tag"
+            git push origin "$tag"
+          fi
+          echo "Releasing $tag"
+          echo "release=true" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.tag.outputs.release == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: GoReleaser
+        if: steps.tag.outputs.release == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        # A rerun after a failed install.yaml upload finds the GitHub release already.
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists, only attaching install.yaml"
+          else
+            goreleaser release --clean
+          fi
+      - name: Attach install.yaml with the image of this release
+        if: steps.tag.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          image=ghcr.io/guettli/readonly-kubernetes-service-account
+          sed "s#$image:latest#$image:$TAG#" deploy/install.yaml >"$RUNNER_TEMP/install.yaml"
+          grep -qF "$image:$TAG" "$RUNNER_TEMP/install.yaml"
+          gh release upload "$TAG" "$RUNNER_TEMP/install.yaml" --clobber

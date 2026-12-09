@@ -1,0 +1,57 @@
+# golangci-lint v2. The version is pinned in mise.toml; prek runs it (prek.toml).
+version: "2"
+
+linters:
+  # The standard set (errcheck, govet, ineffassign, staticcheck, unused) plus these.
+  enable:
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - errname
+    - errorlint
+    - exhaustive
+    - gocritic
+    - gosec
+    - intrange
+    - misspell
+    - modernize
+    - nilerr
+    - noctx
+    - nolintlint
+    - paralleltest
+    - perfsprint
+    - revive
+    - sloglint
+    - thelper
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+  settings:
+    gocritic:
+      enabled-tags: [diagnostic, performance, style]
+      disabled-checks:
+        # A switch with two cases often reads better than if/else.
+        - singleCaseSwitch
+        # The option structs are small, and copies keep them read-only.
+        - hugeParam
+        # Doc comments explain the results; names would shadow the locals.
+        - unnamedResult
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    sloglint:
+      kv-only: true
+      static-msg: true
+  exclusions:
+    presets:
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/guettli/readonly-kubernetes-service-account

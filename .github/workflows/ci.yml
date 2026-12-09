@@ -1,38 +1,57 @@
-name: ci
+name: CI
 
 on:
-  pull_request:
   push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  # Never cancel a run on main: the release waits for its result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
+    # The same hooks as locally (prek.toml), with the tools from mise.toml and mise.lock.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - run: ./hack/lint.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      - run: prek run --all-files --show-diff-on-failure
+      # The betterleaks hook only sees staged changes. This scans all files.
+      - run: betterleaks dir . --redact --no-banner
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
-          go-version-file: go.mod
-      - run: go test ./...
+          install_args: go
+      - run: go test -race ./...
 
-  readme:
+  e2e-kind:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
-          go-version-file: go.mod
-      - run: ./hack/update-readme.sh
-      - run: git diff --exit-code -- README.md
+          install_args: go kind kubectl ko
+      - run: ./hack/e2e-test-with-kind.sh run
+
+  goreleaser:
+    # The release config must stay valid. Builds the binaries and the image, pushes nothing.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          install_args: go goreleaser
+      - run: goreleaser release --snapshot --clean

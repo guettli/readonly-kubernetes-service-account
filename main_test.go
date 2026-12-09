@@ -96,7 +96,7 @@ func TestRenderResourcesIncludesHeaderArgsCommentAndAnnotations(t *testing.T) {
 	}
 
 	got := string(data)
-	if !strings.HasPrefix(got, "# Created by https://github.com/syself/readonly-kubernetes-service-account\n"+opts.argsComment) {
+	if !strings.HasPrefix(got, "# Created by https://github.com/guettli/readonly-kubernetes-service-account\n"+opts.argsComment) {
 		t.Fatalf("rendered YAML missing expected header:\n%s", got)
 	}
 	if !strings.Contains(got, "annotations:") {
@@ -125,7 +125,7 @@ func TestRenderResourcesOmitsArgsLineWhenEmpty(t *testing.T) {
 	}
 
 	got := string(data)
-	want := "# Created by https://github.com/syself/readonly-kubernetes-service-account\n"
+	want := "# Created by https://github.com/guettli/readonly-kubernetes-service-account\n"
 	if got != want {
 		t.Fatalf("renderResources() = %q, want %q", got, want)
 	}
@@ -297,7 +297,7 @@ func TestRenderKubeconfigStartsWithComment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderKubeconfig() error = %v", err)
 	}
-	if !strings.HasPrefix(string(data), "# Created by https://github.com/syself/readonly-kubernetes-service-account\n") {
+	if !strings.HasPrefix(string(data), "# Created by https://github.com/guettli/readonly-kubernetes-service-account\n") {
 		t.Fatalf("kubeconfig does not start with the created-by comment:\n%s", data)
 	}
 }
@@ -318,5 +318,17 @@ func TestBuildKubeconfigInsecureCluster(t *testing.T) {
 	// kubectl refuses a kubeconfig which has both.
 	if len(cluster.CertificateAuthorityData) != 0 {
 		t.Fatalf("cluster.CertificateAuthorityData = %q, want empty", cluster.CertificateAuthorityData)
+	}
+}
+
+func TestParseArgsVersion(t *testing.T) {
+	t.Parallel()
+
+	parsed, err := parseArgs([]string{"version"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseArgs() error = %v", err)
+	}
+	if !parsed.version {
+		t.Fatal("parseArgs() did not parse the version command")
 	}
 }

@@ -3,10 +3,25 @@
 Create a Kubernetes service account which can read everything, except secrets, and a
 kubeconfig which uses it.
 
-The tool has two commands:
+The tool has three commands:
 
 * `yaml` prints the YAML for the ServiceAccount, the ClusterRole and the ClusterRoleBinding.
 * `kubeconfig` creates a kubeconfig which uses the service account.
+* `controller` runs in the cluster and keeps the ClusterRole up to date, for example after
+  somebody added a CRD with a new API group.
+
+## Install
+
+Run it without installing (needs Go):
+
+```bash
+go run github.com/guettli/readonly-kubernetes-service-account@latest --help
+```
+
+Or download a binary for Linux, macOS or Windows from the
+[releases](https://github.com/guettli/readonly-kubernetes-service-account/releases).
+The container image for the controller is
+`ghcr.io/guettli/readonly-kubernetes-service-account`.
 
 ## Usage
 
@@ -18,19 +33,22 @@ Creates a Kubernetes service account which can read everything, except secrets.
 Commands:
   yaml       print the YAML for the ServiceAccount, the ClusterRole and the binding
   kubeconfig create a kubeconfig which uses the service account
+  controller keep the rules of the ClusterRole up to date, for example after
+             somebody added a CRD. It runs until it gets stopped
+  version    print the version
 
 Run "readonly-kubernetes-service-account <command> --help" to see the flags of a command.
 
 Run without installing:
 
-go run github.com/syself/readonly-kubernetes-service-account@latest yaml -o ro-sa.yaml ro-sa
+go run github.com/guettli/readonly-kubernetes-service-account@latest yaml -o ro-sa.yaml ro-sa
 ```
 <!-- usage:end -->
 
 ## The yaml command
 
 ```bash
-go run github.com/syself/readonly-kubernetes-service-account@latest \
+go run github.com/guettli/readonly-kubernetes-service-account@latest \
     yaml -o ro-sa.yaml ro-sa
 kubectl apply -f ro-sa.yaml
 ```
@@ -38,14 +56,18 @@ kubectl apply -f ro-sa.yaml
 The command connects to your cluster to see which API groups and resources exist, but it
 changes nothing there. Up to version v0.0.3 you called the tool without the `yaml` word.
 
+The rules are a snapshot: they list the API groups and resources which exist now. Read on
+to see why the `controller` command exists.
+
 <!-- yaml-usage:start -->
 ```text
 Usage: readonly-kubernetes-service-account yaml [flags] <sa-name>
 Prints the YAML for a service account which can read all resources, except secrets:
 a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
-The SA gets access to all core resources (except secrets), and all non-core API groups.
-Exec, attach, portforward and proxy are left out, because they would give access to
-the inside of a pod, and that includes the secrets the pod uses.
+The SA gets access to all core resources (except secrets), and to the resources of all
+non-core API groups. Exec, attach, portforward and proxy are left out, because they
+would give access to the inside of a pod, and that includes the secrets the pod uses.
+For the same reason console, vnc, vsock, ssh and usbredir (KubeVirt) are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
@@ -78,7 +100,7 @@ Create the service account, the ClusterRole and the binding, and write a kubecon
 a token which never expires:
 
 ```bash
-go run github.com/syself/readonly-kubernetes-service-account@latest \
+go run github.com/guettli/readonly-kubernetes-service-account@latest \
     kubeconfig --apply --long-lived -o ro-sa.kubeconfig ro-sa
 ```
 
@@ -86,7 +108,7 @@ If you applied the YAML yourself, leave out `--apply`. If a token for one day is
 use `--duration 24h` instead of `--long-lived`:
 
 ```bash
-go run github.com/syself/readonly-kubernetes-service-account@latest \
+go run github.com/guettli/readonly-kubernetes-service-account@latest \
     kubeconfig --duration 24h -o ro-sa.kubeconfig ro-sa
 ```
 
@@ -132,6 +154,83 @@ Examples:
 ```
 <!-- kubeconfig-usage:end -->
 
+## The controller command
+
+The `yaml` and `kubeconfig` commands write the rules of the ClusterRole once. The rules
+list the API groups and resources of the cluster. When somebody installs a CRD later, for
+example with a Helm chart, the service account cannot read it.
+
+The `controller` command fixes that. It watches CustomResourceDefinitions and
+APIServices. After each change it asks the API server again which resources exist, and
+updates the rules of the ClusterRole. It also checks every ten minutes (`--resync`), for
+example to see new core resources after an upgrade of Kubernetes. When somebody changes
+the rules by hand, it changes them back.
+
+Install it in the cluster:
+
+```bash
+kubectl apply -f https://github.com/guettli/readonly-kubernetes-service-account/releases/latest/download/install.yaml
+```
+
+This creates the namespace `readonly-kubernetes-service-account` with the controller, and
+the ClusterRole `read-all-except-secrets` without rules. The controller fills in the rules.
+See [deploy/install.yaml](deploy/install.yaml). Then create the service accounts as before,
+with the `kubeconfig` or the `yaml` command.
+
+How it works together with other tools:
+
+* The controller owns only the `rules` and the `created-by` annotation of the ClusterRole
+  (server-side apply with the field manager `readonly-kubernetes-service-account`).
+  `kubeconfig --apply` uses the same field manager, so the two do not fight.
+* GitOps tools like Flux or Argo CD can apply `install.yaml`: it contains the ClusterRole
+  without rules, so they do not fight with the controller. Do not put the output of the
+  `yaml` command into git together with the controller. Its rules are a snapshot: each
+  time the GitOps tool applies them, the controller has to fix them again, and for a
+  moment the service account cannot read new resources.
+* The controller does not create the ClusterRole. It may change only this one
+  ClusterRole, so it has no permission to create ClusterRoles.
+* Kubernetes lets nobody grant permissions which they do not have themselves. The
+  controller cannot read everything, so it needs the `escalate` verb, but only for this
+  one ClusterRole. Whoever controls the controller's service account can put any rule into
+  that ClusterRole. Protect the namespace like any other admin tool.
+* With `--role-name` it manages a different ClusterRole. Change the name in
+  `install.yaml` too.
+
+The controller logs every change of the rules: which group and resource it added or
+removed.
+
+You can run it outside the cluster, too, with your own kubeconfig. That is handy for a
+test, but it stops when you close the terminal.
+
+<!-- controller-usage:start -->
+```text
+Usage: readonly-kubernetes-service-account controller [flags]
+Keeps the rules of the ClusterRole up to date. It runs until it gets stopped.
+The yaml and kubeconfig commands write the rules once. When somebody adds a CRD with a
+new API group later, the service account cannot read it. This command watches CRDs and
+APIServices, discovers the API resources again after each change, and updates the rules
+of the ClusterRole. It also checks every --resync interval, and undoes manual changes
+of the rules.
+It changes only the rules (server-side apply), and only of this one ClusterRole, which
+must exist. It does not create service accounts or bindings.
+Usually it runs in the cluster: see deploy/install.yaml in the repository. It works
+outside the cluster too, with your kubeconfig.
+
+Flags:
+      --health-addr string   serve /healthz and /readyz on this address,
+                             for example :8081. Empty: off
+  -h, --help                 help for controller
+      --resync duration      check this often, even without a watch event
+                             (default 10m0s)
+      --role-name string     name of the ClusterRole to keep up to date
+                             (default "read-all-except-secrets")
+
+Example:
+
+  readonly-kubernetes-service-account controller --role-name read-all-except-secrets
+```
+<!-- controller-usage:end -->
+
 ## Which kind of token?
 
 There is no default. You have to say what you want:
@@ -173,6 +272,18 @@ pod you can read its environment variables, its mounted secrets and its service 
 token. A "readonly" account which can do that can read your secrets, so this tool leaves
 those permissions out.
 
+The same is true for some APIs which are not part of Kubernetes. For example KubeVirt
+opens the console and the VNC screen of a virtual machine with `get`. So the ClusterRole
+does not say "all resources" (`*`) for an API group. It lists the resources of each group,
+and leaves out subresources named `exec`, `attach`, `portforward`, `proxy`, `console`,
+`vnc`, `vsock`, `ssh`, `usbredir` and `token`, and resources named `secrets`. A resource
+which supports none of `get`, `list` and `watch` is left out, too. This list can only know
+the APIs which exist today: when you install an API which opens something via `get`,
+check the ClusterRole.
+
+When an aggregated API (for example metrics-server) does not answer, the tool prints a
+warning and leaves its group out. The controller keeps the rule it had for that group.
+
 If you want to check the permissions yourself, use the `--subresource` form. The short
 form is misleading: `kubectl auth can-i get pods/exec` answers yes, although exec is
 denied.
@@ -188,6 +299,43 @@ Keep in mind what "read everything except secrets" still includes: config maps, 
 and passwords which somebody wrote directly into a pod spec as an environment variable.
 Treat the kubeconfig like a password. A secret which a pod uses via `secretKeyRef` is not
 readable, because the pod spec only contains the name of the secret, not its value.
+
+## Development
+
+The tools (Go, golangci-lint, prek, kind, ko, ...) are pinned in [mise.toml](mise.toml) and
+[mise.lock](mise.lock). Install them with `mise install`. After changing a version in
+`mise.toml`, run `mise lock`.
+
+[prek](https://prek.j178.dev) runs the checks of [prek.toml](prek.toml): golangci-lint
+(config in [.golangci.yml](.golangci.yml)), `go test`, `go mod tidy`, shellcheck, shfmt,
+actionlint, betterleaks, and it checks that the usage texts in this README are up to date.
+Install the git hook with `prek install`, or run all checks with:
+
+```bash
+prek run --all-files
+```
+
+[hack/update-readme.sh](hack/update-readme.sh) copies the usage texts of the program into
+this README.
+
+The end-to-end test creates a kind cluster, checks the output of the `yaml` command, builds
+the image with ko, installs the controller, adds a CRD and checks that the ClusterRole
+follows. It needs Docker:
+
+```bash
+./hack/e2e-test-with-kind.sh run
+```
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs all of this.
+
+### Releases
+
+Every merge to `main` which passed CI and changes the program is released
+([.github/workflows/release.yml](.github/workflows/release.yml)): it gets the next patch
+version. [GoReleaser](https://goreleaser.com) builds the binaries and the container
+image, and the release gets an `install.yaml` with the image of that release. Changes to
+docs, tests, CI or repo tooling are not released. For a minor or major version, push a
+`v*` tag yourself.
 
 ## Feedback?
 
