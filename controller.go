@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -78,7 +79,7 @@ type roleSyncer struct {
 // sync discovers the API resources of the cluster and updates the rules of the
 // ClusterRole when they differ. It reports whether it changed the ClusterRole.
 func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
-	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(s.clientset.Discovery()),
+	rules, failedGroups, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(s.clientset.Discovery()),
 		func(message string) { s.logger.Warn("discovery problem", "detail", message) })
 	if err != nil {
 		return false, err
@@ -92,6 +93,10 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("get cluster role %s: %w", s.roleName, err)
 	}
+
+	// An aggregated API which does not answer for a moment (for example metrics-server
+	// during a restart) must not lose its rule.
+	rules = keepRulesOfGroups(rules, existing.Rules, failedGroups)
 
 	if equality.Semantic.DeepEqual(existing.Rules, rules) {
 		return false, nil
@@ -110,6 +115,36 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 	s.logger.Info("updated ClusterRole", "name", s.roleName,
 		"added", strings.Join(added, " "), "removed", strings.Join(removed, " "))
 	return true, nil
+}
+
+// keepRulesOfGroups adds the existing rules of the given groups to the rules, unless the
+// rules have a rule for the group already. The rules of the non-core groups stay sorted.
+func keepRulesOfGroups(rules, existing []rbacv1.PolicyRule, groups []string) []rbacv1.PolicyRule {
+	if len(groups) == 0 {
+		return rules
+	}
+	hasGroup := map[string]bool{}
+	for i := range rules {
+		for _, group := range rules[i].APIGroups {
+			hasGroup[group] = true
+		}
+	}
+	added := false
+	for i := range existing {
+		rule := &existing[i]
+		if len(rule.APIGroups) == 1 && slices.Contains(groups, rule.APIGroups[0]) && !hasGroup[rule.APIGroups[0]] {
+			rules = append(rules, *rule.DeepCopy())
+			hasGroup[rule.APIGroups[0]] = true
+			added = true
+		}
+	}
+	if added {
+		// The first rule is the one of the core group.
+		slices.SortFunc(rules[1:], func(a, b rbacv1.PolicyRule) int {
+			return strings.Compare(strings.Join(a.APIGroups, ","), strings.Join(b.APIGroups, ","))
+		})
+	}
+	return rules
 }
 
 // clusterRoleApplyConfig contains the rules and the created-by annotation: the field

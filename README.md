@@ -67,7 +67,7 @@ a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
 The SA gets access to all core resources (except secrets), and to the resources of all
 non-core API groups. Exec, attach, portforward and proxy are left out, because they
 would give access to the inside of a pod, and that includes the secrets the pod uses.
-For the same reason console, vnc, ssh and usbredir (KubeVirt) are left out.
+For the same reason console, vnc, vsock, ssh and usbredir (KubeVirt) are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
@@ -276,8 +276,13 @@ The same is true for some APIs which are not part of Kubernetes. For example Kub
 opens the console and the VNC screen of a virtual machine with `get`. So the ClusterRole
 does not say "all resources" (`*`) for an API group. It lists the resources of each group,
 and leaves out subresources named `exec`, `attach`, `portforward`, `proxy`, `console`,
-`vnc`, `ssh`, `usbredir` and `token`, and resources named `secrets`. A resource which
-supports none of `get`, `list` and `watch` is left out, too.
+`vnc`, `vsock`, `ssh`, `usbredir` and `token`, and resources named `secrets`. A resource
+which supports none of `get`, `list` and `watch` is left out, too. This list can only know
+the APIs which exist today: when you install an API which opens something via `get`,
+check the ClusterRole.
+
+When an aggregated API (for example metrics-server) does not answer, the tool prints a
+warning and leaves its group out. The controller keeps the rule it had for that group.
 
 If you want to check the permissions yourself, use the `--subresource` form. The short
 form is misleading: `kubectl auth can-i get pods/exec` answers yes, although exec is

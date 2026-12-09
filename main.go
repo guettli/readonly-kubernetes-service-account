@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -166,7 +167,7 @@ func runYAML(ctx context.Context, opts options, stdout io.Writer) error {
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
-	rules, err := buildReadonlyRules(ctx, discoveryClient, stderrWarner(os.Stderr))
+	rules, _, err := buildReadonlyRules(ctx, discoveryClient, stderrWarner(os.Stderr))
 	if err != nil {
 		return err
 	}
@@ -277,7 +278,7 @@ func loadClientConfig() (*rest.Config, clientcmd.ClientConfig, error) {
 // applyResources creates or updates the ServiceAccount, the ClusterRole and the
 // ClusterRoleBinding in the cluster.
 func applyResources(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, stderr io.Writer) error {
-	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()), stderrWarner(stderr))
+	rules, _, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()), stderrWarner(stderr))
 	if err != nil {
 		return err
 	}
@@ -620,7 +621,7 @@ a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
 The SA gets access to all core resources (except secrets), and to the resources of all
 non-core API groups. Exec, attach, portforward and proxy are left out, because they
 would give access to the inside of a pod, and that includes the secrets the pod uses.
-For the same reason console, vnc, ssh and usbredir (KubeVirt) are left out.
+For the same reason console, vnc, vsock, ssh and usbredir (KubeVirt) are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s
@@ -920,25 +921,30 @@ type apiDiscoverer interface {
 
 // buildReadonlyRules discovers the API resources of the cluster and returns the rules of
 // the ClusterRole.
-func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) ([]rbacv1.PolicyRule, error) {
+//
+// failedGroups are the API groups whose discovery failed, for example because an
+// aggregated API server does not answer. They have no rule.
+func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) (
+	rules []rbacv1.PolicyRule, failedGroups []string, err error,
+) {
 	coreResources, err := coreResourceNames(ctx, discoveryClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	groupRules, err := nonCoreRules(ctx, discoveryClient, warn)
+	groupRules, failedGroups, err := nonCoreRules(ctx, discoveryClient, warn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	rules := []rbacv1.PolicyRule{
+	rules = []rbacv1.PolicyRule{
 		{
 			APIGroups: []string{""},
 			Resources: coreResources,
 			Verbs:     readVerbs(),
 		},
 	}
-	return append(rules, groupRules...), nil
+	return append(rules, groupRules...), failedGroups, nil
 }
 
 func readVerbs() []string {
@@ -982,6 +988,7 @@ var excludedSubresources = map[string]bool{
 	"token":       true,
 	"usbredir":    true,
 	"vnc":         true,
+	"vsock":       true,
 }
 
 // isReadableGroupResource reports whether a resource of a non-core group belongs into
@@ -1004,20 +1011,26 @@ func isReadableGroupResource(resource *metav1.APIResource) bool {
 // all versions of the group. Listing the resources (not "*") keeps subresources like
 // virtualmachineinstances/console out. When an aggregated API does not answer, its group
 // is left out, and warn says so.
-func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) ([]rbacv1.PolicyRule, error) {
+func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(string)) (
+	rules []rbacv1.PolicyRule, failedGroups []string, err error,
+) {
 	_, resourceLists, err := discoveryClient.ServerGroupsAndResourcesWithContext(ctx)
 	if err != nil {
 		var groupErr *discovery.ErrGroupDiscoveryFailed
 		if !errors.As(err, &groupErr) {
-			return nil, fmt.Errorf("discover api resources: %w", err)
+			return nil, nil, fmt.Errorf("discover api resources: %w", err)
 		}
-		failed := make([]string, 0, len(groupErr.Groups))
+		messages := make([]string, 0, len(groupErr.Groups))
 		for groupVersion, groupVersionErr := range groupErr.Groups {
-			failed = append(failed, fmt.Sprintf("%s (%v)", groupVersion, groupVersionErr))
+			messages = append(messages, fmt.Sprintf("%s (%v)", groupVersion, groupVersionErr))
+			if !slices.Contains(failedGroups, groupVersion.Group) {
+				failedGroups = append(failedGroups, groupVersion.Group)
+			}
 		}
-		sort.Strings(failed)
-		for _, message := range failed {
-			warn("discovery failed, the group is left out: " + message)
+		sort.Strings(messages)
+		sort.Strings(failedGroups)
+		for _, message := range messages {
+			warn("discovery failed for " + message)
 		}
 	}
 
@@ -1025,7 +1038,7 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 	for _, resourceList := range resourceLists {
 		groupVersion, err := schema.ParseGroupVersion(resourceList.GroupVersion)
 		if err != nil {
-			return nil, fmt.Errorf("parse group version %q: %w", resourceList.GroupVersion, err)
+			return nil, nil, fmt.Errorf("parse group version %q: %w", resourceList.GroupVersion, err)
 		}
 		if groupVersion.Group == "" {
 			continue
@@ -1048,7 +1061,7 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 	}
 	sort.Strings(groups)
 
-	rules := make([]rbacv1.PolicyRule, 0, len(groups))
+	rules = make([]rbacv1.PolicyRule, 0, len(groups))
 	for _, group := range groups {
 		resources := make([]string, 0, len(resourcesByGroup[group]))
 		for resource := range resourcesByGroup[group] {
@@ -1061,5 +1074,5 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 			Verbs:     readVerbs(),
 		})
 	}
-	return rules, nil
+	return rules, failedGroups, nil
 }

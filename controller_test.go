@@ -156,7 +156,7 @@ func TestNonCoreRulesLeaveOutDangerousResources(t *testing.T) {
 	)
 
 	var warnings []string
-	rules, err := nonCoreRules(context.Background(), fakeDiscovery, func(message string) {
+	rules, _, err := nonCoreRules(context.Background(), fakeDiscovery, func(message string) {
 		warnings = append(warnings, message)
 	})
 	if err != nil {
@@ -288,5 +288,30 @@ func TestParseArgsControllerTakesNoArguments(t *testing.T) {
 
 	if _, err := parseArgs([]string{"controller", "some-sa"}, io.Discard); err == nil {
 		t.Fatal("parseArgs() error = nil, want an error for an argument")
+	}
+}
+
+func TestKeepRulesOfGroups(t *testing.T) {
+	t.Parallel()
+
+	read := []string{"get", "list", "watch"}
+	rules := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: read},
+		{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: read},
+		{APIGroups: []string{"zoo.example.com"}, Resources: []string{"animals"}, Verbs: read},
+	}
+	existing := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: read},
+		{APIGroups: []string{"metrics.k8s.io"}, Resources: []string{"nodes", "pods"}, Verbs: read},
+		{APIGroups: []string{"gone.example.com"}, Resources: []string{"things"}, Verbs: read},
+	}
+
+	got := keepRulesOfGroups(rules, existing, []string{"metrics.k8s.io"})
+	var groups []string
+	for i := range got {
+		groups = append(groups, got[i].APIGroups[0])
+	}
+	if want := []string{"", "apps", "metrics.k8s.io", "zoo.example.com"}; !slices.Equal(groups, want) {
+		t.Fatalf("groups = %q, want %q", groups, want)
 	}
 }
