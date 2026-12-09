@@ -48,9 +48,9 @@ EOF
 	fi
 
 	START_MARKER="$start_marker" \
-	END_MARKER="$end_marker" \
-	UPDATED_BLOCK="$block" \
-	perl -0pi -e '
+		END_MARKER="$end_marker" \
+		UPDATED_BLOCK="$block" \
+		perl -0pi -e '
 		my $start = quotemeta($ENV{START_MARKER});
 		my $end = quotemeta($ENV{END_MARKER});
 		my $replacement = $ENV{UPDATED_BLOCK};
@@ -62,3 +62,4 @@ EOF
 replace_block usage "$(usage_text)"
 replace_block yaml-usage "$(usage_text yaml)"
 replace_block kubeconfig-usage "$(usage_text kubeconfig)"
+replace_block controller-usage "$(usage_text controller)"

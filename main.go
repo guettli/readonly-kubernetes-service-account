@@ -1,6 +1,6 @@
-// Command readonly-kubernetes-service-account has two subcommands: "yaml" prints the
-// YAML for a readonly Kubernetes service account, and "kubeconfig" creates a kubeconfig
-// which uses that service account.
+// Command readonly-kubernetes-service-account has three subcommands: "yaml" prints the
+// YAML for a readonly Kubernetes service account, "kubeconfig" creates a kubeconfig
+// which uses that service account, and "controller" keeps the ClusterRole up to date.
 package main
 
 import (
@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -34,6 +37,12 @@ const (
 	saNamespace       = "default"
 	yamlCmdName       = "yaml"
 	kubeconfigCmdName = "kubeconfig"
+	controllerCmdName = "controller"
+	versionCmdName    = "version"
+
+	defaultRoleName = "read-all-except-secrets"
+	defaultResync   = 10 * time.Minute
+	minResync       = 10 * time.Second
 
 	// rootCACertConfigMap exists in every namespace and holds the CA certificate of the
 	// cluster. It is the fallback when the local kubeconfig has no CA certificate.
@@ -88,6 +97,9 @@ func main() {
 
 var errUsage = errors.New("usage")
 
+// version is set by the release build (.goreleaser.yaml).
+var version = "dev"
+
 type options struct {
 	saName      string
 	namespace   string
@@ -114,6 +126,8 @@ type kubeconfigOptions struct {
 type parsedArgs struct {
 	yaml       *options
 	kubeconfig *kubeconfigOptions
+	controller *controllerOptions
+	version    bool
 }
 
 // Run executes the command and returns a descriptive error when it fails.
@@ -125,14 +139,22 @@ func Run() error {
 
 	switch {
 	case parsed.yaml != nil:
-		return runYAML(*parsed.yaml, os.Stdout)
+		return runYAML(context.Background(), *parsed.yaml, os.Stdout)
 	case parsed.kubeconfig != nil:
 		return runKubeconfig(context.Background(), *parsed.kubeconfig, os.Stdout, os.Stderr)
+	case parsed.version:
+		_, err := fmt.Fprintln(os.Stdout, version)
+		return err
+	case parsed.controller != nil:
+		// Kubernetes stops a pod with SIGTERM.
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runController(ctx, *parsed.controller, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	}
 	return errUsage
 }
 
-func runYAML(opts options, stdout io.Writer) error {
+func runYAML(ctx context.Context, opts options, stdout io.Writer) error {
 	restConfig, _, err := loadClientConfig()
 	if err != nil {
 		return err
@@ -143,7 +165,7 @@ func runYAML(opts options, stdout io.Writer) error {
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
-	rules, err := buildReadonlyRules(discoveryClient)
+	rules, err := buildReadonlyRules(ctx, discoveryClient)
 	if err != nil {
 		return err
 	}
@@ -154,7 +176,8 @@ func runYAML(opts options, stdout io.Writer) error {
 	}
 
 	if opts.outputPath != "" {
-		if err := os.WriteFile(opts.outputPath, data, 0o644); err != nil {
+		// The YAML contains no secret, so others may read it.
+		if err := os.WriteFile(opts.outputPath, data, 0o644); err != nil { //nolint:gosec // see above
 			return fmt.Errorf("write output file: %w", err)
 		}
 		return nil
@@ -168,7 +191,7 @@ func runYAML(opts options, stdout io.Writer) error {
 
 // runKubeconfig creates a token for the service account and writes a kubeconfig which
 // uses that token.
-func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout io.Writer, stderr io.Writer) error {
+func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout, stderr io.Writer) error {
 	restConfig, loader, err := loadClientConfig()
 	if err != nil {
 		return err
@@ -253,7 +276,7 @@ func loadClientConfig() (*rest.Config, clientcmd.ClientConfig, error) {
 // applyResources creates or updates the ServiceAccount, the ClusterRole and the
 // ClusterRoleBinding in the cluster.
 func applyResources(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, stderr io.Writer) error {
-	rules, err := buildReadonlyRules(clientset.Discovery())
+	rules, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()))
 	if err != nil {
 		return err
 	}
@@ -473,7 +496,7 @@ func renderKubeconfig(config *clientcmdapi.Config) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal kubeconfig: %w", err)
 	}
-	return append([]byte("# Created by https://github.com/syself/readonly-kubernetes-service-account\n"), data...), nil
+	return append([]byte("# Created by https://github.com/guettli/readonly-kubernetes-service-account\n"), data...), nil
 }
 
 func parseArgs(args []string, stderr io.Writer) (parsedArgs, error) {
@@ -488,7 +511,20 @@ func parseArgs(args []string, stderr io.Writer) (parsedArgs, error) {
 			parsed.kubeconfig = &opts
 			return nil
 		},
+		func(opts controllerOptions) error {
+			parsed.controller = &opts
+			return nil
+		},
 	)
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   versionCmdName,
+		Short: "Print the version.",
+		Args:  cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			parsed.version = true
+			return nil
+		},
+	})
 	rootCmd.SetArgs(args)
 	rootCmd.SetOut(stderr)
 	rootCmd.SetErr(stderr)
@@ -505,7 +541,7 @@ func parseArgs(args []string, stderr io.Writer) (parsedArgs, error) {
 		}
 		return parsedArgs{}, errUsage
 	}
-	if parsed.yaml == nil && parsed.kubeconfig == nil {
+	if parsed.yaml == nil && parsed.kubeconfig == nil && parsed.controller == nil && !parsed.version {
 		return parsedArgs{}, errUsage
 	}
 
@@ -559,6 +595,8 @@ func usageFor(cmd *cobra.Command) string {
 		return yamlUsageText(cmd)
 	case kubeconfigCmdName:
 		return kubeconfigUsageText(cmd)
+	case controllerCmdName:
+		return controllerUsageText(cmd)
 	default:
 		return rootUsageText(cmd)
 	}
@@ -571,13 +609,16 @@ Creates a Kubernetes service account which can read everything, except secrets.
 Commands:
   %-10s print the YAML for the ServiceAccount, the ClusterRole and the binding
   %-10s create a kubeconfig which uses the service account
+  %-10s keep the rules of the ClusterRole up to date, for example after
+             somebody added a CRD. It runs until it gets stopped
+  %-10s print the version
 
 Run "%s <command> --help" to see the flags of a command.
 
 Run without installing:
 
-go run github.com/syself/readonly-kubernetes-service-account@latest yaml -o ro-sa.yaml ro-sa
-`, cmd.Name(), yamlCmdName, kubeconfigCmdName, cmd.Name())
+go run github.com/guettli/readonly-kubernetes-service-account@latest yaml -o ro-sa.yaml ro-sa
+`, cmd.Name(), yamlCmdName, kubeconfigCmdName, controllerCmdName, versionCmdName, cmd.Name())
 }
 
 func yamlUsageText(cmd *cobra.Command) string {
@@ -626,7 +667,63 @@ Examples:
 		cmd.Root().Name(), cmd.Name())
 }
 
-func newRootCmd(runYAMLCmd func(options) error, runKubeconfigCmd func(kubeconfigOptions) error) *cobra.Command {
+func controllerUsageText(cmd *cobra.Command) string {
+	return fmt.Sprintf(`Usage: %s %s [flags]
+Keeps the rules of the ClusterRole up to date. It runs until it gets stopped.
+The yaml and kubeconfig commands write the rules once. When somebody adds a CRD with a
+new API group later, the service account cannot read it. This command watches CRDs and
+APIServices, discovers the API resources again after each change, and updates the rules
+of the ClusterRole. It also checks every --resync interval, and undoes manual changes
+of the rules.
+It changes only the rules (server-side apply), and only of this one ClusterRole, which
+must exist. It does not create service accounts or bindings.
+Usually it runs in the cluster: see deploy/install.yaml in the repository. It works
+outside the cluster too, with your kubeconfig.
+
+Flags:
+%s
+
+Example:
+
+  %s %s --role-name read-all-except-secrets
+`, cmd.Root().Name(), cmd.Name(),
+		strings.TrimRight(cmd.Flags().FlagUsagesWrapped(80), "\n"),
+		cmd.Root().Name(), cmd.Name())
+}
+
+func newControllerCmd(run func(controllerOptions) error) *cobra.Command {
+	opts := controllerOptions{}
+	cmd := &cobra.Command{
+		Use:           controllerCmdName + " [flags]",
+		Short:         "Keep the rules of the ClusterRole up to date.",
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		Args:          cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			if opts.resync < minResync {
+				return fmt.Errorf("--resync must be at least %s", minResync)
+			}
+			if run == nil {
+				return errors.New("no handler for the controller command")
+			}
+			return run(opts)
+		},
+	}
+
+	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the ClusterRole to keep up to date")
+	cmd.Flags().DurationVar(&opts.resync, "resync", defaultResync, "check this often, even without a watch event")
+	cmd.Flags().StringVar(&opts.healthAddr, "health-addr", "", "serve /healthz and /readyz on this address, for example :8081. Empty: off")
+
+	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+		_, _ = fmt.Fprint(cmd.ErrOrStderr(), controllerUsageText(cmd))
+	})
+
+	return cmd
+}
+
+func newRootCmd(runYAMLCmd func(options) error, runKubeconfigCmd func(kubeconfigOptions) error,
+	runControllerCmd func(controllerOptions) error,
+) *cobra.Command {
 	programName := filepath.Base(os.Args[0])
 
 	// The root command has no work of its own. Without a subcommand it prints the help.
@@ -636,12 +733,13 @@ func newRootCmd(runYAMLCmd func(options) error, runKubeconfigCmd func(kubeconfig
 		SilenceErrors: true,
 		SilenceUsage:  true,
 	}
-	cmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), usageFor(cmd))
 	})
 
 	cmd.AddCommand(newYAMLCmd(runYAMLCmd))
 	cmd.AddCommand(newKubeconfigCmd(runKubeconfigCmd))
+	cmd.AddCommand(newControllerCmd(runControllerCmd))
 
 	return cmd
 }
@@ -667,10 +765,10 @@ func newYAMLCmd(run func(options) error) *cobra.Command {
 
 	cmd.Flags().StringVarP(&opts.outputPath, "output", "o", "", "write YAML to file instead of stdout")
 	cmd.Flags().StringVar(&opts.namespace, "namespace", saNamespace, "namespace for the ServiceAccount subject")
-	cmd.Flags().StringVar(&opts.roleName, "role-name", "read-all-except-secrets", "name of the generated ClusterRole")
+	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the generated ClusterRole")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the generated ClusterRoleBinding (default: <sa-name>-<role-name>)")
 
-	cmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), yamlUsageText(cmd))
 	})
 
@@ -685,7 +783,7 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		Args:          cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(_ *cobra.Command, args []string) error {
 			opts.saName = args[0]
 			opts.bindingName = resolveBindingName(opts.saName, opts.roleName, opts.bindingName)
 			if !opts.longLived && opts.duration <= 0 {
@@ -703,20 +801,20 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.duration, "duration", 0, "how long the token is valid, for example 24h. The API server may grant less")
 	cmd.Flags().BoolVar(&opts.longLived, "long-lived", false, "use a token which never expires. It is stored in a secret named <sa-name>-token")
 	cmd.Flags().BoolVar(&opts.apply, "apply", false, "create the ServiceAccount, the ClusterRole and the ClusterRoleBinding in the cluster first")
-	cmd.Flags().StringVar(&opts.roleName, "role-name", "read-all-except-secrets", "name of the ClusterRole, only used with --apply")
+	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the ClusterRole, only used with --apply")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the ClusterRoleBinding, only used with --apply (default: <sa-name>-<role-name>)")
 
 	cmd.MarkFlagsMutuallyExclusive("duration", "long-lived")
 	cmd.MarkFlagsOneRequired("duration", "long-lived")
 
-	cmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), kubeconfigUsageText(cmd))
 	})
 
 	return cmd
 }
 
-func resolveBindingName(saName string, roleName string, bindingName string) string {
+func resolveBindingName(saName, roleName, bindingName string) string {
 	if bindingName != "" {
 		return bindingName
 	}
@@ -784,7 +882,7 @@ func buildResources(opts options, rules []rbacv1.PolicyRule) clusterResources {
 	}
 }
 
-func objectMeta(name string, namespace string) metav1.ObjectMeta {
+func objectMeta(name, namespace string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{
 		Name:      name,
 		Namespace: namespace,
@@ -797,7 +895,7 @@ func objectMeta(name string, namespace string) metav1.ObjectMeta {
 func renderResources(resources clusterResources, argsComment string) ([]byte, error) {
 	var buf bytes.Buffer
 
-	buf.WriteString("# Created by https://github.com/syself/readonly-kubernetes-service-account\n")
+	buf.WriteString("# Created by https://github.com/guettli/readonly-kubernetes-service-account\n")
 	if argsComment != "" {
 		buf.WriteString(argsComment)
 	}
@@ -815,13 +913,21 @@ func renderResources(resources clusterResources, argsComment string) ([]byte, er
 	return buf.Bytes(), nil
 }
 
-func buildReadonlyRules(discoveryClient discovery.DiscoveryInterface) ([]rbacv1.PolicyRule, error) {
-	coreResources, err := coreResourceNames(discoveryClient)
+// apiDiscoverer is the part of the discovery client which this tool needs.
+type apiDiscoverer interface {
+	discovery.ServerGroupsInterfaceWithContext
+	discovery.ServerResourcesInterfaceWithContext
+}
+
+// buildReadonlyRules discovers the API resources of the cluster and returns the rules of
+// the ClusterRole.
+func buildReadonlyRules(ctx context.Context, discoveryClient apiDiscoverer) ([]rbacv1.PolicyRule, error) {
+	coreResources, err := coreResourceNames(ctx, discoveryClient)
 	if err != nil {
 		return nil, err
 	}
 
-	groups, err := nonCoreGroups(discoveryClient)
+	groups, err := nonCoreGroups(ctx, discoveryClient)
 	if err != nil {
 		return nil, err
 	}
@@ -845,8 +951,8 @@ func buildReadonlyRules(discoveryClient discovery.DiscoveryInterface) ([]rbacv1.
 	return rules, nil
 }
 
-func coreResourceNames(discoveryClient discovery.DiscoveryInterface) ([]string, error) {
-	resources, err := discoveryClient.ServerResourcesForGroupVersion("v1")
+func coreResourceNames(ctx context.Context, discoveryClient apiDiscoverer) ([]string, error) {
+	resources, err := discoveryClient.ServerResourcesForGroupVersionWithContext(ctx, "v1")
 	if err != nil {
 		return nil, fmt.Errorf("discover core resources: %w", err)
 	}
@@ -868,8 +974,8 @@ func coreResourceNames(discoveryClient discovery.DiscoveryInterface) ([]string, 
 	return names, nil
 }
 
-func nonCoreGroups(discoveryClient discovery.DiscoveryInterface) ([]string, error) {
-	groups, err := discoveryClient.ServerGroups()
+func nonCoreGroups(ctx context.Context, discoveryClient apiDiscoverer) ([]string, error) {
+	groups, err := discoveryClient.ServerGroupsWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("discover api groups: %w", err)
 	}

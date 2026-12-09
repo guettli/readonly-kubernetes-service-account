@@ -11,7 +11,12 @@ Creates a temporary kind cluster with a random name, runs `go run . yaml e2e-rea
 against that cluster, and compares the generated YAML with the checked-in fixture at
 `hack/e2e-test-with-kind/expected.yaml`.
 
-The kind cluster and temporary kubeconfig are deleted automatically on exit.
+Then it builds the container image with ko, installs the controller with
+deploy/install.yaml, adds a CRD with a new API group, and checks that the controller
+adds the group to the ClusterRole, and removes it after the CRD is gone.
+
+Needs go, kind, kubectl and ko (`mise install` provides them), and docker.
+The kind cluster and temporary files are deleted automatically on exit.
 EOF
 }
 
@@ -20,19 +25,29 @@ if [[ $# -ne 1 || ${1:-} != "run" ]]; then
 	exit 2
 fi
 
-readonly script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly repo_root="$(cd -- "$script_dir/.." && pwd)"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/.." && pwd)"
+actual_file="$(mktemp)"
+kubeconfig_file="$(mktemp)"
+readonly script_dir repo_root actual_file kubeconfig_file
 readonly expected_file="$script_dir/e2e-test-with-kind/expected.yaml"
-readonly actual_file="$(mktemp)"
-readonly kubeconfig_file="$(mktemp)"
-readonly kind_image="kindest/node:v1.33.1"
 readonly service_account_name="e2e-readonly-sa"
+readonly role_name="read-all-except-secrets"
+readonly controller_namespace="readonly-kubernetes-service-account"
+readonly crd_group="e2e.example.com"
+# expected.yaml depends on the Kubernetes version: update both together.
+readonly kind_image="kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 cluster_name=""
 
 cleanup() {
 	local exit_code=$?
 	trap - EXIT INT TERM
 	if [[ -n "$cluster_name" ]]; then
+		if [[ $exit_code -ne 0 ]]; then
+			echo "Logs of the controller:" >&2
+			KUBECONFIG="$kubeconfig_file" kubectl -n "$controller_namespace" \
+				logs deployment/controller --tail=100 >&2 || true
+		fi
 		kind delete cluster --name "$cluster_name" >/dev/null 2>&1 || true
 	fi
 	rm -f "$actual_file" "$kubeconfig_file"
@@ -40,6 +55,39 @@ cleanup() {
 }
 
 trap cleanup EXIT INT TERM
+
+# wait_for runs the command once a second, until it succeeds. It gives up after 90 seconds.
+wait_for() {
+	local description="$1"
+	shift
+	local i
+	for i in $(seq 90); do
+		if "$@" >/dev/null 2>&1; then
+			echo "ok: $description (after ${i}s)"
+			return 0
+		fi
+		sleep 1
+	done
+	echo "timeout: $description" >&2
+	return 1
+}
+
+role_groups() {
+	kubectl get clusterrole "$role_name" -o jsonpath='{.rules[*].apiGroups}'
+}
+
+role_has_group() {
+	local groups
+	groups="$(role_groups)"
+	grep -qF "\"$1\"" <<<"$groups"
+}
+
+# role_lacks_group fails when kubectl fails: an error must not look like success.
+role_lacks_group() {
+	local groups
+	groups="$(role_groups)"
+	! grep -qF "\"$1\"" <<<"$groups"
+}
 
 cluster_name="readonly-sa-e2e-$(LC_ALL=C od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 
@@ -49,14 +97,66 @@ kind create cluster \
 	--image "$kind_image" \
 	--wait 120s \
 	--kubeconfig "$kubeconfig_file"
+export KUBECONFIG="$kubeconfig_file"
 
 echo "Generating YAML with go run . yaml $service_account_name"
 (
 	cd "$repo_root"
-	KUBECONFIG="$kubeconfig_file" go run . yaml "$service_account_name" >"$actual_file"
+	go run . yaml "$service_account_name" >"$actual_file"
 )
 
 echo "Comparing generated YAML with $expected_file"
 diff -u "$expected_file" "$actual_file"
+
+echo "Building the image with ko and loading it into kind"
+image="$(
+	cd "$repo_root"
+	KO_DOCKER_REPO=kind.local KIND_CLUSTER_NAME="$cluster_name" ko build --sbom=none --base-import-paths .
+)"
+echo "Image: $image"
+
+echo "Installing the controller"
+sed "s#ghcr.io/guettli/readonly-kubernetes-service-account:latest#$image#" "$repo_root/deploy/install.yaml" |
+	kubectl apply -f -
+kubectl -n "$controller_namespace" rollout status deployment/controller --timeout=120s
+wait_for "the controller filled the ClusterRole" role_has_group apps
+
+# The output of the yaml command contains the same ClusterRole, with rules. kubectl and the
+# controller must not fight about them.
+kubectl apply -f "$actual_file"
+
+echo "Adding a CRD with the new API group $crd_group"
+kubectl apply -f - <<EOF
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.$crd_group
+spec:
+  group: $crd_group
+  names:
+    kind: Widget
+    plural: widgets
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+EOF
+wait_for "the controller added $crd_group" role_has_group "$crd_group"
+
+readonly sa_user="system:serviceaccount:default:$service_account_name"
+wait_for "the service account can list widgets" \
+	kubectl auth can-i list "widgets.$crd_group" --as="$sa_user"
+if kubectl auth can-i list secrets --as="$sa_user" >/dev/null 2>&1; then
+	echo "error: the service account can list secrets" >&2
+	exit 1
+fi
+
+echo "Deleting the CRD"
+kubectl delete crd "widgets.$crd_group"
+wait_for "the controller removed $crd_group" role_lacks_group "$crd_group"
 
 echo "kind e2e test passed"

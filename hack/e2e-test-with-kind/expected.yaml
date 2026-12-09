@@ -1,4 +1,4 @@
-# Created by https://github.com/syself/readonly-kubernetes-service-account
+# Created by https://github.com/guettli/readonly-kubernetes-service-account
 apiVersion: v1
 kind: ServiceAccount
 metadata:

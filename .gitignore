@@ -3,3 +3,4 @@
 /*.kubeconfig
 /*.yaml
 /readonly-kubernetes-service-account
+/dist

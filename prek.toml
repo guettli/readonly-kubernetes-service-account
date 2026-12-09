@@ -1,0 +1,99 @@
+# Git hooks for `prek`, a pre-commit replacement written in Rust: https://prek.j178.dev
+# The tools are pinned in mise.toml. Run all hooks with: prek run --all-files
+# CI runs the same (.github/workflows/ci.yml).
+#:schema https://www.schemastore.org/prek.json
+
+[[repos]]
+repo = "builtin"
+
+[[repos.hooks]]
+id = "check-added-large-files"
+
+[[repos.hooks]]
+id = "check-merge-conflict"
+
+[[repos.hooks]]
+id = "check-yaml"
+# deploy/install.yaml and the e2e fixture contain several documents.
+args = ["--allow-multiple-documents"]
+
+[[repos.hooks]]
+id = "check-toml"
+
+[[repos.hooks]]
+id = "end-of-file-fixer"
+
+[[repos.hooks]]
+id = "trailing-whitespace"
+
+[[repos.hooks]]
+id = "mixed-line-ending"
+
+[[repos.hooks]]
+id = "check-executables-have-shebangs"
+
+[[repos]]
+repo = "local"
+
+# Block commits that contain secrets.
+[[repos.hooks]]
+id = "betterleaks"
+name = "betterleaks (secrets)"
+entry = "mise exec betterleaks -- betterleaks git --pre-commit --staged --redact --verbose"
+language = "system"
+pass_filenames = false
+stages = ["pre-commit"]
+
+[[repos.hooks]]
+id = "go-mod-tidy"
+name = "go mod tidy"
+entry = "mise exec go -- go mod tidy -diff"
+language = "system"
+files = '(\.go|^go\.mod|^go\.sum)$'
+pass_filenames = false
+
+[[repos.hooks]]
+id = "golangci-lint"
+name = "golangci-lint (incl. gofumpt and goimports)"
+entry = "mise exec go golangci-lint -- golangci-lint run ./..."
+language = "system"
+types = ["go"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "go-test"
+name = "go test"
+entry = "mise exec go -- go test ./..."
+language = "system"
+types = ["go"]
+pass_filenames = false
+
+# The usage texts in README.md come from the program.
+[[repos.hooks]]
+id = "update-readme"
+name = "README usage is up to date"
+entry = "mise exec go -- hack/update-readme.sh"
+language = "system"
+files = '(\.go|^README\.md|^hack/update-readme\.sh)$'
+pass_filenames = false
+
+[[repos.hooks]]
+id = "shellcheck"
+name = "shellcheck"
+entry = "mise exec shellcheck -- shellcheck"
+language = "system"
+types = ["shell"]
+
+[[repos.hooks]]
+id = "shfmt"
+name = "shfmt"
+entry = "mise exec shfmt -- shfmt -d"
+language = "system"
+types = ["shell"]
+
+[[repos.hooks]]
+id = "actionlint"
+name = "actionlint"
+entry = "mise exec actionlint shellcheck -- actionlint"
+language = "system"
+files = '^\.github/workflows/'
