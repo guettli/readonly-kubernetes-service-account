@@ -89,6 +89,22 @@ func isCredentialResource(base string) bool {
 	return base == "secrets" || base == "kubeconfigs" || strings.Contains(base, "token")
 }
 
+// credentialGroupResources are resources of a known API group which hold copies of
+// other resources, Secrets included. Fleet (Rancher) stores the rendered manifests of
+// a GitRepo in contents, bundles and bundledeployments.
+var credentialGroupResources = map[string]bool{
+	"fleet.cattle.io/bundledeployments": true,
+	"fleet.cattle.io/bundles":           true,
+	"fleet.cattle.io/contents":          true,
+}
+
+// isGrantableGroupResource is isGrantableResource, plus the resources of
+// credentialGroupResources.
+func isGrantableGroupResource(group, name string) bool {
+	base, _, _ := strings.Cut(name, "/")
+	return isGrantableResource(name) && !credentialGroupResources[group+"/"+base]
+}
+
 // isGrantableResource reports whether the resource name may be in the ClusterRole: it is
 // a valid name, it holds no credentials, and it has no subresource, or an allowed one.
 func isGrantableResource(name string) bool {
@@ -1165,7 +1181,7 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 				warn(fmt.Sprintf("ignoring the invalid resource name %q in %s", resource.Name, groupVersion.Group))
 				continue
 			}
-			if !isReadableResource(resource) {
+			if !isReadableResource(resource) || !isGrantableGroupResource(groupVersion.Group, resource.Name) {
 				continue
 			}
 			if resourcesByGroup[groupVersion.Group] == nil {

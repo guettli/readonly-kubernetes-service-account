@@ -287,10 +287,16 @@ Of the subresources it contains only `status`, `scale` and `log`: a list of the 
 ones would miss the next one, which a new API adds. Resources named `secrets` or
 `kubeconfigs`, or with `token` in the name, are left out in every group: some APIs keep
 credentials in their own resources. For example Rancher stores the tokens of its users in
-`tokens.management.cattle.io`, in plain text unless token hashing is on. A resource which
-supports none of `get`, `list` and `watch` is left out, too. The rules only contain the verbs `get`, `list` and `watch`, never `*`. Names
-from the discovery which are not valid resource or group names are ignored, so a broken
-aggregated API cannot add a wildcard.
+`tokens.management.cattle.io`, in plain text unless token hashing is on. Fleet's
+`contents`, `bundles` and `bundledeployments` are left out, because they hold copies of
+the manifests Fleet deploys, Secrets included. A resource which supports none of `get`,
+`list` and `watch` is left out, too. The rules only contain the verbs `get`, `list` and
+`watch`, never `*`. Names from the discovery which are not valid resource or group names
+are ignored, so a broken aggregated API cannot add a wildcard.
+
+These filters go by name. They cannot see a password which somebody wrote into a
+resource that is fine to read, for example as a literal environment variable of a pod
+or a CronJob. Check what your cluster stores where.
 
 When an aggregated API (for example metrics-server) does not answer, the `yaml` and
 `kubeconfig --apply` commands fail, because the ClusterRole would lack its group. Use
@@ -314,8 +320,9 @@ kubectl exec some-pod -- env                     # forbidden
 Keep in mind what "read everything except secrets" still includes: config maps, pod logs,
 and passwords which somebody wrote directly into a pod spec as an environment variable,
 or into a custom resource (for example the cloud-init user data of a KubeVirt VM, or the
-values of a Flux HelmRelease). Treat the kubeconfig like a password. A secret which a pod uses via `secretKeyRef` is not
-readable, because the pod spec only contains the name of the secret, not its value.
+values of a Flux HelmRelease). Treat the kubeconfig like a password. A secret which a pod
+uses via `secretKeyRef` is not readable, because the pod spec only contains the name of
+the secret, not its value.
 
 ## Development
 

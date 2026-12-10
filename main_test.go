@@ -428,6 +428,17 @@ func TestIsGrantableResource(t *testing.T) {
 	}
 }
 
+func TestIsGrantableGroupResource(t *testing.T) {
+	t.Parallel()
+
+	if isGrantableGroupResource("fleet.cattle.io", "contents") || isGrantableGroupResource("fleet.cattle.io", "bundles/status") {
+		t.Error("fleet contents and bundles must not be grantable")
+	}
+	if !isGrantableGroupResource("fleet.cattle.io", "gitrepos") || !isGrantableGroupResource("example.com", "contents") {
+		t.Error("gitrepos, and contents of another group, must be grantable")
+	}
+}
+
 func TestIsValidGroup(t *testing.T) {
 	t.Parallel()
 
