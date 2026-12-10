@@ -172,7 +172,7 @@ func TestParseArgsNeedsACommand(t *testing.T) {
 	}
 }
 
-func TestIsExcludedCoreResource(t *testing.T) {
+func TestIsReadableResourceCore(t *testing.T) {
 	t.Parallel()
 
 	excluded := []string{

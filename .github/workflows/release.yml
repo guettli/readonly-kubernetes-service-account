@@ -26,6 +26,8 @@ on:
 permissions:
   contents: write
   packages: write
+  # gh run list: did CI pass for a hand-pushed tag?
+  actions: read
 
 concurrency:
   # One group, so two runs never build the same release. A pending run that a later
@@ -125,9 +127,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         # A rerun after a failed upload finds the GitHub release already. GoReleaser then
-        # uploads all assets again (replace_existing_artifacts in .goreleaser.yaml). The
-        # build is reproducible, so the image keeps its digest.
-        run: goreleaser release --clean
+        # uploads all assets again (replace_existing_artifacts in .goreleaser.yaml). An
+        # image which exists already is not pushed again: that would move :latest back
+        # to this release, when a newer one exists by now.
+        run: |
+          image=ghcr.io/guettli/readonly-kubernetes-service-account
+          if docker buildx imagetools inspect "$image:$TAG" >/dev/null 2>&1; then
+            echo "Image $image:$TAG exists, not pushing it again"
+            goreleaser release --clean --skip=ko
+          else
+            goreleaser release --clean
+          fi
       - name: Attach install.yaml with the image of this release
         if: steps.tag.outputs.release == 'true'
         env:

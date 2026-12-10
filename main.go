@@ -1152,6 +1152,10 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 		}
 		for i := range resourceList.APIResources {
 			resource := &resourceList.APIResources[i]
+			if !resourceNamePattern.MatchString(resource.Name) {
+				warn(fmt.Sprintf("ignoring the invalid resource name %q in %s", resource.Name, groupVersion.Group))
+				continue
+			}
 			if !isReadableResource(resource) {
 				continue
 			}

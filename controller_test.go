@@ -169,8 +169,9 @@ func TestNonCoreRulesLeaveOutDangerousResources(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nonCoreRules() error = %v", err)
 	}
-	if len(warnings) != 0 {
-		t.Fatalf("unexpected warnings: %v", warnings)
+	// "*" and the nested subresource are not valid names.
+	if len(warnings) != 2 {
+		t.Fatalf("got warnings %q, want two about invalid names", warnings)
 	}
 	want := []rbacv1.PolicyRule{
 		{APIGroups: []string{"example.com"}, Resources: []string{"gadgets", "widgets"}, Verbs: read},
