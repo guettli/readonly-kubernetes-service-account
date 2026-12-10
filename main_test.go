@@ -408,6 +408,11 @@ func TestIsGrantableResource(t *testing.T) {
 		"widgets.v2":                             true,
 		"secrets":                                false,
 		"secrets/status":                         false,
+		"tokens":                                 false,
+		"tokens/status":                          false,
+		"samltokens":                             false,
+		"clusterregistrationtokens":              false,
+		"kubeconfigs":                            false,
 		"*":                                      false,
 		"pods/*":                                 false,
 		"":                                       false,
@@ -420,6 +425,17 @@ func TestIsGrantableResource(t *testing.T) {
 		if got := isGrantableResource(name); got != want {
 			t.Errorf("isGrantableResource(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+func TestIsGrantableGroupResource(t *testing.T) {
+	t.Parallel()
+
+	if isGrantableGroupResource("fleet.cattle.io", "contents") || isGrantableGroupResource("fleet.cattle.io", "bundles/status") {
+		t.Error("fleet contents and bundles must not be grantable")
+	}
+	if !isGrantableGroupResource("fleet.cattle.io", "gitrepos") || !isGrantableGroupResource("example.com", "contents") {
+		t.Error("gitrepos, and contents of another group, must be grantable")
 	}
 }
 

@@ -166,7 +166,7 @@ func sanitizedRule(rule *rbacv1.PolicyRule) (rbacv1.PolicyRule, bool) {
 	}
 	resources := make([]string, 0, len(rule.Resources))
 	for _, resource := range rule.Resources {
-		if isGrantableResource(resource) {
+		if isGrantableGroupResource(rule.APIGroups[0], resource) {
 			resources = append(resources, resource)
 		}
 	}
