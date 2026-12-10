@@ -31,9 +31,7 @@ rules:
   - persistentvolumes
   - persistentvolumes/status
   - pods
-  - pods/ephemeralcontainers
   - pods/log
-  - pods/resize
   - pods/status
   - podtemplates
   - replicationcontrollers
@@ -123,7 +121,6 @@ rules:
   - certificates.k8s.io
   resources:
   - certificatesigningrequests
-  - certificatesigningrequests/approval
   - certificatesigningrequests/status
   - clustertrustbundles
   - podcertificaterequests

@@ -65,9 +65,10 @@ Usage: readonly-kubernetes-service-account yaml [flags] <sa-name>
 Prints the YAML for a service account which can read all resources, except secrets:
 a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
 The SA gets access to all core resources (except secrets), and to the resources of all
-non-core API groups. Exec, attach, portforward and proxy are left out, because they
-would give access to the inside of a pod, and that includes the secrets the pod uses.
-For the same reason console, vnc, vsock, ssh and usbredir (KubeVirt) are left out.
+non-core API groups. Of the subresources, only status, scale and log are included:
+exec, attach, portforward and proxy would give access to the inside of a pod, and that
+includes the secrets the pod uses. For the same reason the console and vnc of KubeVirt
+are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
@@ -75,6 +76,9 @@ command do that for you with --apply.
 By default it prints the YAML to stdout. With -o it writes the YAML to a file.
 
 Flags:
+      --allow-partial         continue when the discovery of an API group
+                              fails (for example an aggregated API is
+                              down): that group gets no rule
       --binding-name string   name of the generated ClusterRoleBinding
                               (default: <sa-name>-<role-name>)
   -h, --help                  help for yaml
@@ -128,6 +132,9 @@ The service account must exist in the cluster, unless you use --apply.
 You have to say how long the token is valid: --duration or --long-lived.
 
 Flags:
+      --allow-partial         with --apply: continue when the discovery of
+                              an API group fails (for example an
+                              aggregated API is down): that group gets no rule
       --apply                 create the ServiceAccount, the ClusterRole
                               and the ClusterRoleBinding in the cluster first
       --binding-name string   name of the ClusterRoleBinding, only used
@@ -274,15 +281,21 @@ those permissions out.
 
 The same is true for some APIs which are not part of Kubernetes. For example KubeVirt
 opens the console and the VNC screen of a virtual machine with `get`. So the ClusterRole
-does not say "all resources" (`*`) for an API group. It lists the resources of each group,
-and leaves out subresources named `exec`, `attach`, `portforward`, `proxy`, `console`,
-`vnc`, `vsock`, `ssh`, `usbredir` and `token`, and resources named `secrets`. A resource
-which supports none of `get`, `list` and `watch` is left out, too. This list can only know
-the APIs which exist today: when you install an API which opens something via `get`,
-check the ClusterRole.
+does not say "all resources" (`*`) for an API group. It lists the resources of each group.
+Of the subresources it contains only `status`, `scale` and `log`: a list of the dangerous
+ones would miss the next one, which a new API adds. Resources named `secrets` are left
+out in every group, and so is a resource which supports none of `get`, `list` and
+`watch`. The rules only contain the verbs `get`, `list` and `watch`, never `*`. Names
+from the discovery which are not valid resource or group names are ignored, so a broken
+aggregated API cannot add a wildcard.
 
-When an aggregated API (for example metrics-server) does not answer, the tool prints a
-warning and leaves its group out. The controller keeps the rule it had for that group.
+When an aggregated API (for example metrics-server) does not answer, the `yaml` and
+`kubeconfig --apply` commands fail, because the ClusterRole would lack its group. Use
+`--allow-partial` to go on without that group. The controller keeps the rule it had for
+that group, and removes from it what it would not grant itself.
+
+The `kubeconfig` command checks with the API server that the token belongs to the service
+account, before it writes the kubeconfig.
 
 If you want to check the permissions yourself, use the `--subresource` form. The short
 form is misleading: `kubectl auth can-i get pods/exec` answers yes, although exec is
@@ -296,8 +309,9 @@ kubectl exec some-pod -- env                     # forbidden
 ```
 
 Keep in mind what "read everything except secrets" still includes: config maps, pod logs,
-and passwords which somebody wrote directly into a pod spec as an environment variable.
-Treat the kubeconfig like a password. A secret which a pod uses via `secretKeyRef` is not
+and passwords which somebody wrote directly into a pod spec as an environment variable,
+or into a custom resource (for example the cloud-init user data of a KubeVirt VM, or the
+values of a Flux HelmRelease). Treat the kubeconfig like a password. A secret which a pod uses via `secretKeyRef` is not
 readable, because the pod spec only contains the name of the secret, not its value.
 
 ## Development
@@ -333,9 +347,12 @@ CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs all of this.
 Every merge to `main` which passed CI and changes the program is released
 ([.github/workflows/release.yml](.github/workflows/release.yml)): it gets the next patch
 version. [GoReleaser](https://goreleaser.com) builds the binaries and the container
-image, and the release gets an `install.yaml` with the image of that release. Changes to
-docs, tests, CI or repo tooling are not released. For a minor or major version, push a
-`v*` tag yourself.
+image, and the release gets an `install.yaml` with the image of that release, pinned by
+digest. Changes to docs, tests, CI or repo tooling are not released. For a minor or major
+version, push a `v*` tag yourself, after CI passed for that commit.
+
+[Renovate](https://docs.renovatebot.com) ([renovate.json5](renovate.json5)) opens weekly
+pull requests for the tools, Go modules, GitHub Actions and the base image.
 
 ## Feedback?
 

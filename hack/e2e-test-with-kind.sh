@@ -29,7 +29,8 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 actual_file="$(mktemp)"
 kubeconfig_file="$(mktemp)"
-readonly script_dir repo_root actual_file kubeconfig_file
+ro_kubeconfig="$(mktemp)"
+readonly script_dir repo_root actual_file kubeconfig_file ro_kubeconfig
 readonly expected_file="$script_dir/e2e-test-with-kind/expected.yaml"
 readonly service_account_name="e2e-readonly-sa"
 readonly role_name="read-all-except-secrets"
@@ -50,7 +51,7 @@ cleanup() {
 		fi
 		kind delete cluster --name "$cluster_name" >/dev/null 2>&1 || true
 	fi
-	rm -f "$actual_file" "$kubeconfig_file"
+	rm -f "$actual_file" "$kubeconfig_file" "$ro_kubeconfig"
 	exit "$exit_code"
 }
 
@@ -154,6 +155,28 @@ if kubectl auth can-i list secrets --as="$sa_user" >/dev/null 2>&1; then
 	echo "error: the service account can list secrets" >&2
 	exit 1
 fi
+
+echo "Creating kubeconfigs for the service account"
+for token_flag in "--duration=1h" "--long-lived"; do
+	(
+		cd "$repo_root"
+		go run . kubeconfig "$token_flag" -o "$ro_kubeconfig" "$service_account_name"
+	)
+	if [[ "$(stat -c %a "$ro_kubeconfig")" != 600 ]]; then
+		echo "error: the kubeconfig is not mode 0600" >&2
+		exit 1
+	fi
+	whoami="$(KUBECONFIG="$ro_kubeconfig" kubectl auth whoami -o jsonpath='{.status.userInfo.username}')"
+	if [[ $whoami != "$sa_user" ]]; then
+		echo "error: the kubeconfig ($token_flag) authenticates as $whoami, not as $sa_user" >&2
+		exit 1
+	fi
+	echo "ok: kubeconfig $token_flag authenticates as $whoami"
+	if KUBECONFIG="$ro_kubeconfig" kubectl get secrets -A >/dev/null 2>&1; then
+		echo "error: the kubeconfig ($token_flag) can read secrets" >&2
+		exit 1
+	fi
+done
 
 echo "Applying the old YAML again: it lacks $crd_group, the controller must add it back"
 kubectl apply -f "$actual_file"

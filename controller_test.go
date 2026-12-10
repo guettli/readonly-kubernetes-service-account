@@ -10,6 +10,7 @@ import (
 	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/kubernetes/fake"
@@ -30,7 +31,10 @@ func newFakeCluster(t *testing.T, groupVersions ...string) (*fake.Clientset, *fa
 	fakeDiscovery.Resources = []*metav1.APIResourceList{{
 		GroupVersion: "v1",
 		APIResources: []metav1.APIResource{
-			{Name: "pods"}, {Name: "pods/exec"}, {Name: "secrets"}, {Name: "configmaps"},
+			{Name: "pods", Verbs: readVerbs()},
+			{Name: "pods/exec", Verbs: []string{"get", "create"}},
+			{Name: "secrets", Verbs: readVerbs()},
+			{Name: "configmaps", Verbs: readVerbs()},
 		},
 	}}
 	for _, groupVersion := range groupVersions {
@@ -138,6 +142,9 @@ func TestNonCoreRulesLeaveOutDangerousResources(t *testing.T) {
 				{Name: "virtualmachineinstances/console", Verbs: []string{"get"}},
 				{Name: "virtualmachineinstances/vnc", Verbs: []string{"get"}},
 				{Name: "virtualmachineinstances/guestosinfo", Verbs: []string{"get"}},
+				{Name: "virtualmachineinstances/vnc/screenshot", Verbs: []string{"get"}},
+				{Name: "virtualmachineinstances/status", Verbs: []string{"get"}},
+				{Name: "*", Verbs: read},
 			},
 		},
 		&metav1.APIResourceList{
@@ -169,7 +176,7 @@ func TestNonCoreRulesLeaveOutDangerousResources(t *testing.T) {
 		{APIGroups: []string{"example.com"}, Resources: []string{"gadgets", "widgets"}, Verbs: read},
 		{
 			APIGroups: []string{"subresources.kubevirt.io"},
-			Resources: []string{"virtualmachineinstances/guestosinfo"}, Verbs: read,
+			Resources: []string{"virtualmachineinstances/status"}, Verbs: read,
 		},
 	}
 	if len(rules) != len(want) {
@@ -313,5 +320,48 @@ func TestKeepRulesOfGroups(t *testing.T) {
 	}
 	if want := []string{"", "apps", "metrics.k8s.io", "zoo.example.com"}; !slices.Equal(groups, want) {
 		t.Fatalf("groups = %q, want %q", groups, want)
+	}
+}
+
+func TestKeepRulesOfGroupsDropsWidenedRules(t *testing.T) {
+	t.Parallel()
+
+	read := []string{"get", "list", "watch"}
+	rules := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: read}}
+	existing := []rbacv1.PolicyRule{
+		// Widened by hand: all verbs, a wildcard and a console subresource.
+		{
+			APIGroups: []string{"metrics.k8s.io"},
+			Resources: []string{"pods", "*", "pods/console", "secrets"},
+			Verbs:     []string{"*"},
+		},
+		{APIGroups: []string{"*"}, Resources: []string{"pods"}, Verbs: read},
+	}
+
+	got := keepRulesOfGroups(rules, existing, []string{"metrics.k8s.io", "*"})
+	want := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: read},
+		{APIGroups: []string{"metrics.k8s.io"}, Resources: []string{"pods"}, Verbs: read},
+	}
+	if !equality.Semantic.DeepEqual(got, want) {
+		t.Fatalf("keepRulesOfGroups() = %+v, want %+v", got, want)
+	}
+}
+
+func TestSyncRejectsAggregationRule(t *testing.T) {
+	t.Parallel()
+
+	clientset, _ := newFakeCluster(t, "apps/v1")
+	role, err := clientset.RbacV1().ClusterRoles().Get(t.Context(), defaultRoleName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	role.AggregationRule = &rbacv1.AggregationRule{}
+	if _, err := clientset.RbacV1().ClusterRoles().Update(t.Context(), role, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = newTestSyncer(clientset).sync(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "aggregationRule") {
+		t.Fatalf("sync() error = %v, want an error about the aggregationRule", err)
 	}
 }

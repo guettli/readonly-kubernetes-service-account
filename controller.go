@@ -93,6 +93,10 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("get cluster role %s: %w", s.roleName, err)
 	}
+	if existing.AggregationRule != nil {
+		// The aggregation controller of Kubernetes would overwrite the rules.
+		return false, fmt.Errorf("ClusterRole %s has an aggregationRule: remove it, the controller manages the rules", s.roleName)
+	}
 
 	// An aggregated API which does not answer for a moment (for example metrics-server
 	// during a restart) must not lose its rule.
@@ -119,6 +123,8 @@ func (s *roleSyncer) sync(ctx context.Context) (bool, error) {
 
 // keepRulesOfGroups adds the existing rules of the given groups to the rules, unless the
 // rules have a rule for the group already. The rules of the non-core groups stay sorted.
+// It keeps only what the controller would grant itself (see sanitizedRule): somebody
+// may have widened the rule by hand, and the controller must not keep that.
 func keepRulesOfGroups(rules, existing []rbacv1.PolicyRule, groups []string) []rbacv1.PolicyRule {
 	if len(groups) == 0 {
 		return rules
@@ -132,11 +138,16 @@ func keepRulesOfGroups(rules, existing []rbacv1.PolicyRule, groups []string) []r
 	added := false
 	for i := range existing {
 		rule := &existing[i]
-		if len(rule.APIGroups) == 1 && slices.Contains(groups, rule.APIGroups[0]) && !hasGroup[rule.APIGroups[0]] {
-			rules = append(rules, *rule.DeepCopy())
-			hasGroup[rule.APIGroups[0]] = true
-			added = true
+		if len(rule.APIGroups) != 1 || !slices.Contains(groups, rule.APIGroups[0]) || hasGroup[rule.APIGroups[0]] {
+			continue
 		}
+		kept, ok := sanitizedRule(rule)
+		if !ok {
+			continue
+		}
+		rules = append(rules, kept)
+		hasGroup[rule.APIGroups[0]] = true
+		added = true
 	}
 	if added {
 		// The first rule is the one of the core group.
@@ -145,6 +156,28 @@ func keepRulesOfGroups(rules, existing []rbacv1.PolicyRule, groups []string) []r
 		})
 	}
 	return rules
+}
+
+// sanitizedRule returns the rule with only the read verbs and the grantable resources.
+// It is false when nothing is left, or when the group is not valid.
+func sanitizedRule(rule *rbacv1.PolicyRule) (rbacv1.PolicyRule, bool) {
+	if len(rule.APIGroups) != 1 || !isValidGroup(rule.APIGroups[0]) {
+		return rbacv1.PolicyRule{}, false
+	}
+	resources := make([]string, 0, len(rule.Resources))
+	for _, resource := range rule.Resources {
+		if isGrantableResource(resource) {
+			resources = append(resources, resource)
+		}
+	}
+	if len(resources) == 0 {
+		return rbacv1.PolicyRule{}, false
+	}
+	return rbacv1.PolicyRule{
+		APIGroups: []string{rule.APIGroups[0]},
+		Resources: resources,
+		Verbs:     readVerbs(),
+	}, true
 }
 
 // clusterRoleApplyConfig contains the rules and the created-by annotation: the field

@@ -1,0 +1,52 @@
+// Renovate config, like in shellenv.
+//
+// It keeps the tools in mise.toml (and mise.lock), the Go modules, the GitHub Actions
+// and the base image of the container (.goreleaser.yaml) current. Weekly, grouped into
+// few PRs, 14 days after a release. A merged PR is released automatically, if it
+// changes the program (.github/workflows/release.yml).
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended", "helpers:pinGitHubActionDigests"],
+  timezone: "Europe/Berlin",
+  schedule: ["before 6am on monday"],
+  minimumReleaseAge: "14 days",
+  prConcurrentLimit: 5,
+  postUpdateOptions: ["gomodTidy"],
+  // The controller can change RBAC in every cluster which runs it: a human merges,
+  // after green CI (the e2e job runs the controller in kind).
+  automerge: false,
+  customManagers: [
+    {
+      // No built-in manager reads .goreleaser.yaml.
+      customType: "regex",
+      managerFilePatterns: ["/^\\.goreleaser\\.yaml$/"],
+      matchStrings: [
+        "base_image: (?<depName>[^\\s@:]+):(?<currentValue>[^\\s@]+)@(?<currentDigest>sha256:[a-f0-9]+)",
+      ],
+      datasourceTemplate: "docker",
+      autoReplaceStringTemplate: "base_image: {{{depName}}}:{{{newValue}}}@{{{newDigest}}}",
+    },
+  ],
+  packageRules: [
+    {
+      matchManagers: ["mise"],
+      groupName: "tools",
+    },
+    {
+      matchManagers: ["gomod"],
+      matchDepTypes: ["toolchain"],
+      matchUpdateTypes: ["major", "minor"],
+      enabled: false,
+    },
+    {
+      // client-go, api and apimachinery are released together.
+      matchManagers: ["gomod"],
+      matchDepTypes: ["require", "indirect"],
+      groupName: "go modules",
+    },
+    {
+      matchManagers: ["github-actions"],
+      groupName: "actions",
+    },
+  ],
+}

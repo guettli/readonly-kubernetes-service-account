@@ -2,8 +2,9 @@ name: Release
 
 # Every commit on main that passed CI and changes the program is released: it gets the
 # next patch version. GoReleaser builds the binaries and the container image, and the
-# release gets install.yaml with the image tag of the release. A v* tag pushed by hand
-# (for a minor or major version) is released as it is.
+# release gets install.yaml with the image of the release, pinned by digest. A v* tag
+# pushed by hand (for a minor or major version) is released as it is, but only when CI
+# passed for its commit.
 #
 # After CI, not next to it: a tag must never point at a commit whose CI failed.
 #
@@ -51,7 +52,18 @@ jobs:
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
         run: |
+          if [ "$EVENT" = push ]; then
+            # A tag pushed by hand skips the workflow_run gate: check CI ourselves.
+            sha=$(git rev-parse HEAD)
+            ok=$(gh run list --repo "$REPO" --workflow CI --commit "$sha" --status success --json databaseId --jq length)
+            if [ "$ok" = 0 ]; then
+              echo "::error::CI did not pass for $sha: push the tag after CI is green, or rerun this workflow then"
+              exit 1
+            fi
+          fi
           versions() { git tag --list 'v*' "$@" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V; }
           tag=$(versions --points-at HEAD | tail -n1)
           # install.yaml is the last step: without it, the release is not done yet, and a
@@ -112,13 +124,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
-        # A rerun after a failed install.yaml upload finds the GitHub release already.
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists, only attaching install.yaml"
-          else
-            goreleaser release --clean
-          fi
+        # A rerun after a failed upload finds the GitHub release already. GoReleaser then
+        # uploads all assets again (replace_existing_artifacts in .goreleaser.yaml). The
+        # build is reproducible, so the image keeps its digest.
+        run: goreleaser release --clean
       - name: Attach install.yaml with the image of this release
         if: steps.tag.outputs.release == 'true'
         env:
@@ -126,6 +135,12 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           image=ghcr.io/guettli/readonly-kubernetes-service-account
-          sed "s#$image:latest#$image:$TAG#" deploy/install.yaml >"$RUNNER_TEMP/install.yaml"
-          grep -qF "$image:$TAG" "$RUNNER_TEMP/install.yaml"
+          # The digest pins the image: a tag can be moved, a digest not.
+          digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest for $image:$TAG: '$digest'"
+            exit 1
+          fi
+          sed "s#$image:latest#$image:$TAG@$digest#" deploy/install.yaml >"$RUNNER_TEMP/install.yaml"
+          grep -qF "$image:$TAG@$digest" "$RUNNER_TEMP/install.yaml"
           gh release upload "$TAG" "$RUNNER_TEMP/install.yaml" --clobber
