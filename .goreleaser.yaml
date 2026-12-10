@@ -7,6 +7,9 @@ builds:
       - CGO_ENABLED=0
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    # Reproducible binaries: a rerun of a release builds the same programs.
+    flags: [-trimpath]
+    mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
       - -s -w -X main.version={{ .Tag }}
 
@@ -18,7 +21,8 @@ kos:
       - "{{ .Tag }}"
       - latest
     bare: true
-    base_image: cgr.dev/chainguard/static
+    # Pinned by digest, so a release is reproducible. Renovate updates the digest.
+    base_image: cgr.dev/chainguard/static:latest@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
     platforms: [linux/amd64, linux/arm64]
     ldflags:
       - -s -w -X main.version={{ .Tag }}
@@ -36,6 +40,10 @@ archives:
     files:
       - LICENSE
       - README.md
+
+release:
+  # A rerun of the release workflow completes a release whose upload failed.
+  replace_existing_artifacts: true
 
 checksum:
   name_template: checksums.txt

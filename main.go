@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -26,6 +28,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
@@ -53,38 +57,47 @@ const (
 	tokenSecretWaitTimeout = 30 * time.Second
 )
 
-// excludedCoreResources are core resources which the generated ClusterRole does not contain.
+// allowedSubresources are the only subresources the ClusterRole contains. It is an
+// allowlist, because "get" on many subresources is not a read:
 //
-// Secrets are excluded because not being able to read them is the point of this tool.
+//   - "get pods/exec" runs commands in a pod: kubectl runs exec over a WebSocket
+//     connection, and that is an HTTP GET. The same holds for attach and portforward.
+//   - "get pods/proxy", "services/proxy" and "nodes/proxy" send HTTP requests to pods
+//     and kubelets. The kubelet API runs commands, too.
+//   - KubeVirt serves virtualmachineinstances/console, /vnc and /vsock via "get".
 //
-// The exec, attach, portforward and proxy subresources are excluded because "get" on them
-// is not a read. Kubectl runs exec over a WebSocket connection, and that is an HTTP GET,
-// so "get pods/exec" is enough to run commands in any pod of the cluster. From inside the
-// pod you can read its environment variables, its mounted secrets and its service account
-// token. In other words: granting these makes "cannot read secrets" meaningless.
-//
-// The last group only works with create or update. A reader cannot use them anyway, so
-// there is no reason to grant them.
-var excludedCoreResources = map[string]bool{
-	"secrets": true,
-
-	"nodes/proxy":      true,
-	"pods/attach":      true,
-	"pods/exec":        true,
-	"pods/portforward": true,
-	"pods/proxy":       true,
-	"services/proxy":   true,
-
-	"bindings":              true,
-	"namespaces/finalize":   true,
-	"pods/binding":          true,
-	"pods/eviction":         true,
-	"serviceaccounts/token": true,
+// From inside a pod or VM you can read its environment variables, its mounted secrets
+// and its service account token. In other words: granting these makes "cannot read
+// secrets" meaningless. A denylist would grant the next such subresource, which a new
+// Kubernetes version or a new aggregated API adds, so this list says what is allowed.
+var allowedSubresources = map[string]bool{
+	"log":    true,
+	"scale":  true,
+	"status": true,
 }
 
-// isExcludedCoreResource reports whether the core resource must be left out of the ClusterRole.
-func isExcludedCoreResource(name string) bool {
-	return excludedCoreResources[name] || strings.HasPrefix(name, "secrets/")
+// resourceNamePattern matches a resource, or a resource and one subresource. Discovery
+// gets the names from the API server and from aggregated API servers. A broken or
+// malicious one could return "*" or other strange names, and "*" in a rule grants all.
+var resourceNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(/[a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`)
+
+// isGrantableResource reports whether the resource name may be in the ClusterRole: it is
+// a valid name, it is not secrets, and it has no subresource, or an allowed one.
+func isGrantableResource(name string) bool {
+	if !resourceNamePattern.MatchString(name) {
+		return false
+	}
+	base, subresource, hasSubresource := strings.Cut(name, "/")
+	if base == "secrets" {
+		return false
+	}
+	return !hasSubresource || allowedSubresources[subresource]
+}
+
+// isValidGroup reports whether the API group name is a valid, non-core group. It is
+// never "*".
+func isValidGroup(group string) bool {
+	return len(validation.IsDNS1123Subdomain(group)) == 0
 }
 
 func main() {
@@ -102,25 +115,57 @@ var errUsage = errors.New("usage")
 // version is set by the release build (.goreleaser.yaml).
 var version = "dev"
 
+// versionString returns the version of the release build. For "go install" and
+// "go run ...@v1.2.3", which do not set it, it returns the module version.
+func versionString() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		info = nil
+	}
+	return resolveVersion(version, info)
+}
+
+func resolveVersion(releaseVersion string, info *debug.BuildInfo) string {
+	if releaseVersion != "dev" {
+		return releaseVersion
+	}
+	if info != nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return releaseVersion
+}
+
+// checkFailedGroups returns an error when the discovery of an API group failed, unless
+// the user allows a partial ClusterRole.
+func checkFailedGroups(failedGroups []string, allowPartial bool) error {
+	if len(failedGroups) == 0 || allowPartial {
+		return nil
+	}
+	return fmt.Errorf("discovery failed for the API groups %q: the ClusterRole would lack them. "+
+		"Fix the API service, or use --allow-partial", failedGroups)
+}
+
 type options struct {
-	saName      string
-	namespace   string
-	roleName    string
-	bindingName string
-	outputPath  string
-	argsComment string
+	saName       string
+	namespace    string
+	roleName     string
+	bindingName  string
+	outputPath   string
+	argsComment  string
+	allowPartial bool
 }
 
 // kubeconfigOptions are the options of the kubeconfig subcommand.
 type kubeconfigOptions struct {
-	saName      string
-	namespace   string
-	roleName    string
-	bindingName string
-	duration    time.Duration
-	longLived   bool
-	apply       bool
-	outputPath  string
+	saName       string
+	namespace    string
+	roleName     string
+	bindingName  string
+	duration     time.Duration
+	longLived    bool
+	apply        bool
+	outputPath   string
+	allowPartial bool
 }
 
 // parsedArgs holds the options of the subcommand which the user called. Exactly one
@@ -145,7 +190,7 @@ func Run() error {
 	case parsed.kubeconfig != nil:
 		return runKubeconfig(context.Background(), *parsed.kubeconfig, os.Stdout, os.Stderr)
 	case parsed.version:
-		_, err := fmt.Fprintln(os.Stdout, version)
+		_, err := fmt.Fprintln(os.Stdout, versionString())
 		return err
 	case parsed.controller != nil:
 		// Kubernetes stops a pod with SIGTERM.
@@ -167,8 +212,11 @@ func runYAML(ctx context.Context, opts options, stdout io.Writer) error {
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
-	rules, _, err := buildReadonlyRules(ctx, discoveryClient, stderrWarner(os.Stderr))
+	rules, failedGroups, err := buildReadonlyRules(ctx, discoveryClient, stderrWarner(os.Stderr))
 	if err != nil {
+		return err
+	}
+	if err := checkFailedGroups(failedGroups, opts.allowPartial); err != nil {
 		return err
 	}
 
@@ -204,13 +252,19 @@ func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout, stderr i
 		return fmt.Errorf("create client: %w", err)
 	}
 
+	if !opts.longLived && opts.duration > 24*time.Hour {
+		_, _ = fmt.Fprintf(stderr, "warning: a token valid for %s is hard to revoke: you have to delete the service account\n",
+			opts.duration)
+	}
+
 	if opts.apply {
 		if err := applyResources(ctx, clientset, opts, stderr); err != nil {
 			return err
 		}
 	}
 
-	if _, err := clientset.CoreV1().ServiceAccounts(opts.namespace).Get(ctx, opts.saName, metav1.GetOptions{}); err != nil {
+	serviceAccount, err := clientset.CoreV1().ServiceAccounts(opts.namespace).Get(ctx, opts.saName, metav1.GetOptions{})
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return fmt.Errorf("service account %s/%s does not exist: apply the YAML of this tool first, or use --apply",
 				opts.namespace, opts.saName)
@@ -221,7 +275,7 @@ func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout, stderr i
 	var token string
 	var caData []byte
 	if opts.longLived {
-		token, caData, err = longLivedToken(ctx, clientset, opts, stderr)
+		token, caData, err = longLivedToken(ctx, clientset, opts, serviceAccount.UID, stderr)
 	} else {
 		token, err = expiringToken(ctx, clientset, opts, stderr)
 	}
@@ -234,6 +288,10 @@ func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout, stderr i
 		if err != nil {
 			return err
 		}
+	}
+
+	if err := verifyTokenIdentity(ctx, restConfig, caData, token, opts); err != nil {
+		return err
 	}
 
 	kubeconfig := buildKubeconfig(opts, clusterName(loader), restConfig, caData, token)
@@ -249,15 +307,59 @@ func runKubeconfig(ctx context.Context, opts kubeconfigOptions, stdout, stderr i
 		return nil
 	}
 
-	// A kubeconfig with a token in it is a credential, so keep it readable by its owner only.
-	if err := os.WriteFile(opts.outputPath, data, 0o600); err != nil {
-		return fmt.Errorf("write output file: %w", err)
-	}
-	if err := os.Chmod(opts.outputPath, 0o600); err != nil {
-		return fmt.Errorf("chmod output file: %w", err)
+	if err := writePrivateFile(opts.outputPath, data); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(stderr, "wrote %s\n", opts.outputPath)
 	_, _ = fmt.Fprintf(stderr, "try it with: KUBECONFIG=%s kubectl get pods -A\n", opts.outputPath)
+	return nil
+}
+
+// writePrivateFile writes the data to a new file with mode 0600, and renames it to path.
+// A kubeconfig with a token in it is a credential, so only its owner may read it. Writing
+// to path directly would keep the mode of an existing file, and follow a symlink.
+func writePrivateFile(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".kubeconfig-*")
+	if err != nil {
+		return fmt.Errorf("create output file: %w", err)
+	}
+	tempPath := file.Name()
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tempPath, path)
+	}
+	if err != nil {
+		_ = os.Remove(tempPath)
+		return fmt.Errorf("write output file: %w", err)
+	}
+	return nil
+}
+
+// verifyTokenIdentity asks the API server who the token belongs to, and fails unless it
+// is the service account. A reused Secret could hold the token of another account.
+func verifyTokenIdentity(ctx context.Context, restConfig *rest.Config, caData []byte, token string, opts kubeconfigOptions) error {
+	config := rest.AnonymousClientConfig(restConfig)
+	config.BearerToken = token
+	if !config.Insecure && len(caData) > 0 {
+		config.CAData = caData
+		config.CAFile = ""
+	}
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("create client for the token: %w", err)
+	}
+	review, err := clientset.AuthenticationV1().SelfSubjectReviews().Create(ctx,
+		&authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("check the identity of the token: %w", err)
+	}
+	want := "system:serviceaccount:" + opts.namespace + ":" + opts.saName
+	if got := review.Status.UserInfo.Username; got != want {
+		return fmt.Errorf("the token belongs to %q, not to %q", got, want)
+	}
 	return nil
 }
 
@@ -278,8 +380,11 @@ func loadClientConfig() (*rest.Config, clientcmd.ClientConfig, error) {
 // applyResources creates or updates the ServiceAccount, the ClusterRole and the
 // ClusterRoleBinding in the cluster.
 func applyResources(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, stderr io.Writer) error {
-	rules, _, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()), stderrWarner(stderr))
+	rules, failedGroups, err := buildReadonlyRules(ctx, discovery.ToDiscoveryInterfaceWithContext(clientset.Discovery()), stderrWarner(stderr))
 	if err != nil {
+		return err
+	}
+	if err := checkFailedGroups(failedGroups, opts.allowPartial); err != nil {
 		return err
 	}
 
@@ -378,7 +483,9 @@ func expiringToken(ctx context.Context, clientset kubernetes.Interface, opts kub
 
 // longLivedToken creates a token secret and waits until Kubernetes has filled it. Such a
 // token is valid until the secret gets deleted.
-func longLivedToken(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, stderr io.Writer) (string, []byte, error) {
+func longLivedToken(ctx context.Context, clientset kubernetes.Interface, opts kubeconfigOptions, saUID types.UID,
+	stderr io.Writer,
+) (string, []byte, error) {
 	name := opts.saName + "-token"
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -408,9 +515,20 @@ func longLivedToken(ctx context.Context, clientset kubernetes.Interface, opts ku
 			if err != nil {
 				return false, err
 			}
-			if current.Annotations[corev1.ServiceAccountNameKey] != opts.saName {
-				return false, fmt.Errorf("secret %s/%s belongs to service account %q",
-					opts.namespace, name, current.Annotations[corev1.ServiceAccountNameKey])
+			if current.Type != corev1.SecretTypeServiceAccountToken ||
+				current.Annotations[corev1.ServiceAccountNameKey] != opts.saName {
+				return false, fmt.Errorf("secret %s/%s is not a token of service account %q",
+					opts.namespace, name, opts.saName)
+			}
+			// Kubernetes sets the UID when it fills in the token. A different UID is the
+			// token of a deleted service account with the same name.
+			uid, ok := current.Annotations[corev1.ServiceAccountUIDKey]
+			if !ok {
+				return false, nil
+			}
+			if uid != string(saUID) {
+				return false, fmt.Errorf("secret %s/%s belongs to an older service account %q: delete it",
+					opts.namespace, name, opts.saName)
 			}
 			token = current.Data["token"]
 			caData = current.Data["ca.crt"]
@@ -619,9 +737,10 @@ func yamlUsageText(cmd *cobra.Command) string {
 Prints the YAML for a service account which can read all resources, except secrets:
 a ServiceAccount, a ClusterRole and a ClusterRoleBinding.
 The SA gets access to all core resources (except secrets), and to the resources of all
-non-core API groups. Exec, attach, portforward and proxy are left out, because they
-would give access to the inside of a pod, and that includes the secrets the pod uses.
-For the same reason console, vnc, vsock, ssh and usbredir (KubeVirt) are left out.
+non-core API groups. Of the subresources, only status, scale and log are included:
+exec, attach, portforward and proxy would give access to the inside of a pod, and that
+includes the secrets the pod uses. For the same reason the console and vnc of KubeVirt
+are left out.
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s
@@ -761,6 +880,7 @@ func newYAMLCmd(run func(options) error) *cobra.Command {
 	cmd.Flags().StringVar(&opts.namespace, "namespace", saNamespace, "namespace for the ServiceAccount subject")
 	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the generated ClusterRole")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the generated ClusterRoleBinding (default: <sa-name>-<role-name>)")
+	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "continue when the discovery of an API group fails (for example an aggregated API is down): that group gets no rule")
 
 	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), yamlUsageText(cmd))
@@ -797,6 +917,7 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.apply, "apply", false, "create the ServiceAccount, the ClusterRole and the ClusterRoleBinding in the cluster first")
 	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the ClusterRole, only used with --apply")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the ClusterRoleBinding, only used with --apply (default: <sa-name>-<role-name>)")
+	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "with --apply: "+"continue when the discovery of an API group fails (for example an aggregated API is down): that group gets no rule")
 
 	cmd.MarkFlagsMutuallyExclusive("duration", "long-lived")
 	cmd.MarkFlagsOneRequired("duration", "long-lived")
@@ -960,7 +1081,7 @@ func coreResourceNames(ctx context.Context, discoveryClient apiDiscoverer) ([]st
 	names := make([]string, 0, len(resources.APIResources))
 	for i := range resources.APIResources {
 		resource := &resources.APIResources[i]
-		if isExcludedCoreResource(resource.Name) {
+		if !isReadableResource(resource) {
 			continue
 		}
 		names = append(names, resource.Name)
@@ -974,29 +1095,11 @@ func coreResourceNames(ctx context.Context, discoveryClient apiDiscoverer) ([]st
 	return names, nil
 }
 
-// excludedSubresources are subresources of non-core groups which "get" would open,
-// although they are not a read: like pods/exec, they give access to the inside of a
-// workload. For example KubeVirt serves virtualmachineinstances/console and /vnc via
-// "get". "token" would create credentials.
-var excludedSubresources = map[string]bool{
-	"attach":      true,
-	"console":     true,
-	"exec":        true,
-	"portforward": true,
-	"proxy":       true,
-	"ssh":         true,
-	"token":       true,
-	"usbredir":    true,
-	"vnc":         true,
-	"vsock":       true,
-}
-
-// isReadableGroupResource reports whether a resource of a non-core group belongs into
-// the ClusterRole: it supports a read verb, it is not called secrets, and it is not one
-// of the excludedSubresources.
-func isReadableGroupResource(resource *metav1.APIResource) bool {
-	name, subresource, _ := strings.Cut(resource.Name, "/")
-	if name == "secrets" || excludedSubresources[subresource] {
+// isReadableResource reports whether a resource belongs into the ClusterRole: it is
+// grantable (see isGrantableResource), and it supports a read verb. Resources like
+// bindings or serviceaccounts/token, which only support create, are left out.
+func isReadableResource(resource *metav1.APIResource) bool {
+	if !isGrantableResource(resource.Name) {
 		return false
 	}
 	for _, verb := range resource.Verbs {
@@ -1043,9 +1146,17 @@ func nonCoreRules(ctx context.Context, discoveryClient apiDiscoverer, warn func(
 		if groupVersion.Group == "" {
 			continue
 		}
+		if !isValidGroup(groupVersion.Group) {
+			warn(fmt.Sprintf("ignoring the invalid API group name %q", groupVersion.Group))
+			continue
+		}
 		for i := range resourceList.APIResources {
 			resource := &resourceList.APIResources[i]
-			if !isReadableGroupResource(resource) {
+			if !resourceNamePattern.MatchString(resource.Name) {
+				warn(fmt.Sprintf("ignoring the invalid resource name %q in %s", resource.Name, groupVersion.Group))
+				continue
+			}
+			if !isReadableResource(resource) {
 				continue
 			}
 			if resourcesByGroup[groupVersion.Group] == nil {
