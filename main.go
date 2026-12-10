@@ -81,14 +81,22 @@ var allowedSubresources = map[string]bool{
 // malicious one could return "*" or other strange names, and "*" in a rule grants all.
 var resourceNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?(/[a-z0-9]([-a-z0-9]*[a-z0-9])?)?$`)
 
+// isCredentialResource reports whether a resource, by its name, holds credentials like
+// a Secret does. Some APIs store tokens in their own resources, not in Secrets. For
+// example Rancher keeps the bearer tokens of its users in tokens.management.cattle.io,
+// in plain text unless token hashing is on. Reading one is logging in as that user.
+func isCredentialResource(base string) bool {
+	return base == "secrets" || base == "kubeconfigs" || strings.Contains(base, "token")
+}
+
 // isGrantableResource reports whether the resource name may be in the ClusterRole: it is
-// a valid name, it is not secrets, and it has no subresource, or an allowed one.
+// a valid name, it holds no credentials, and it has no subresource, or an allowed one.
 func isGrantableResource(name string) bool {
 	if !resourceNamePattern.MatchString(name) {
 		return false
 	}
 	base, subresource, hasSubresource := strings.Cut(name, "/")
-	if base == "secrets" {
+	if isCredentialResource(base) {
 		return false
 	}
 	return !hasSubresource || allowedSubresources[subresource]
@@ -740,7 +748,8 @@ The SA gets access to all core resources (except secrets), and to the resources 
 non-core API groups. Of the subresources, only status, scale and log are included:
 exec, attach, portforward and proxy would give access to the inside of a pod, and that
 includes the secrets the pod uses. For the same reason the console and vnc of KubeVirt
-are left out.
+are left out. In every API group, resources which hold credentials are left out:
+secrets, kubeconfigs, and all with "token" in the name (like Rancher's tokens).
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s

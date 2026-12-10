@@ -68,7 +68,8 @@ The SA gets access to all core resources (except secrets), and to the resources 
 non-core API groups. Of the subresources, only status, scale and log are included:
 exec, attach, portforward and proxy would give access to the inside of a pod, and that
 includes the secrets the pod uses. For the same reason the console and vnc of KubeVirt
-are left out.
+are left out. In every API group, resources which hold credentials are left out:
+secrets, kubeconfigs, and all with "token" in the name (like Rancher's tokens).
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
@@ -283,9 +284,11 @@ The same is true for some APIs which are not part of Kubernetes. For example Kub
 opens the console and the VNC screen of a virtual machine with `get`. So the ClusterRole
 does not say "all resources" (`*`) for an API group. It lists the resources of each group.
 Of the subresources it contains only `status`, `scale` and `log`: a list of the dangerous
-ones would miss the next one, which a new API adds. Resources named `secrets` are left
-out in every group, and so is a resource which supports none of `get`, `list` and
-`watch`. The rules only contain the verbs `get`, `list` and `watch`, never `*`. Names
+ones would miss the next one, which a new API adds. Resources named `secrets` or
+`kubeconfigs`, or with `token` in the name, are left out in every group: some APIs keep
+credentials in their own resources. For example Rancher stores the tokens of its users in
+`tokens.management.cattle.io`, in plain text unless token hashing is on. A resource which
+supports none of `get`, `list` and `watch` is left out, too. The rules only contain the verbs `get`, `list` and `watch`, never `*`. Names
 from the discovery which are not valid resource or group names are ignored, so a broken
 aggregated API cannot add a wildcard.
 
