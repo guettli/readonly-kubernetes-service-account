@@ -13,7 +13,8 @@ against that cluster, and compares the generated YAML with the checked-in fixtur
 
 Then it builds the container image with ko, installs the controller with
 deploy/install.yaml, adds a CRD with a new API group, and checks that the controller
-adds the group to the ClusterRole, and removes it after the CRD is gone.
+adds the group to the ClusterRole, and removes it after the CRD is gone. It checks that
+--allow-service-proxy-get allows GET requests to one Service, and nothing else.
 
 Needs go, kind, kubectl and ko (`mise install` provides them), and docker.
 The kind cluster and temporary files are deleted automatically on exit.
@@ -177,6 +178,59 @@ for token_flag in "--duration=1h" "--long-lived"; do
 		exit 1
 	fi
 done
+
+echo "--allow-service-proxy-get: GET to one Service via the proxy of the API server"
+# The health endpoint of the controller is the Service: it needs no other image.
+kubectl -n "$controller_namespace" apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: health
+spec:
+  selector:
+    app.kubernetes.io/name: readonly-kubernetes-service-account
+  ports:
+    - port: 8081
+      targetPort: health
+EOF
+(
+	cd "$repo_root"
+	go run . kubeconfig --apply --duration=1h -o "$ro_kubeconfig" \
+		--allow-service-proxy-get "$controller_namespace/health:8081" "$service_account_name"
+)
+readonly proxy_path="/api/v1/namespaces/$controller_namespace/services"
+wait_for "the service account can GET /healthz of the Service" \
+	env KUBECONFIG="$ro_kubeconfig" kubectl get --raw "$proxy_path/health:8081/proxy/healthz"
+# RBAC compares the name in the URL as a string: without the port it is another name.
+for denied in "get --raw $proxy_path/health/proxy/healthz" \
+	"create --raw $proxy_path/health:8081/proxy/healthz -f /dev/null" \
+	"get --raw /api/v1/namespaces/kube-system/services/kube-dns:53/proxy/"; do
+	# shellcheck disable=SC2086 # the words are the arguments
+	if output="$(KUBECONFIG="$ro_kubeconfig" kubectl $denied 2>&1)"; then
+		echo "error: the service account may: kubectl $denied" >&2
+		exit 1
+	fi
+	if ! grep -q Forbidden <<<"$output"; then
+		echo "error: kubectl $denied failed, but not with Forbidden: $output" >&2
+		exit 1
+	fi
+	echo "ok: forbidden: kubectl $denied"
+done
+
+echo "kubeconfig --apply without --allow-service-proxy-get takes the access away"
+(
+	cd "$repo_root"
+	go run . kubeconfig --apply --duration=1h -o "$ro_kubeconfig" "$service_account_name"
+)
+if kubectl -n "$controller_namespace" get role "$service_account_name-service-proxy-get" >/dev/null 2>&1; then
+	echo "error: the Role of --allow-service-proxy-get is still there" >&2
+	exit 1
+fi
+if KUBECONFIG="$ro_kubeconfig" kubectl get --raw "$proxy_path/health:8081/proxy/healthz" >/dev/null 2>&1; then
+	echo "error: the service account may still GET /healthz of the Service" >&2
+	exit 1
+fi
+echo "ok: the access is gone"
 
 echo "Applying the old YAML again: it lacks $crd_group, the controller must add it back"
 kubectl apply -f "$actual_file"
