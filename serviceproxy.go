@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
 	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/validation"
 	rbacv1ac "k8s.io/client-go/applyconfigurations/rbac/v1"
+	"k8s.io/client-go/kubernetes"
 )
 
 // serviceProxyGetFlag is the flag which lets the service account send GET requests to
@@ -110,4 +115,52 @@ func roleBindingApplyConfig(binding *rbacv1.RoleBinding) *rbacv1ac.RoleBindingAp
 		config.WithSubjects(rbacv1ac.Subject().WithKind(s.Kind).WithName(s.Name).WithNamespace(s.Namespace))
 	}
 	return config
+}
+
+// pruneServiceProxyRoles deletes the RoleBindings and Roles of --allow-service-proxy-get
+// (this name, created by this tool) in the namespaces which are not named any more:
+// without it, leaving out a Service would not take the access away.
+func pruneServiceProxyRoles(ctx context.Context, clientset kubernetes.Interface, name string,
+	wanted map[string][]string, stderr io.Writer,
+) error {
+	created := objectMeta(name, "").Annotations
+	isOurs := func(meta *metav1.ObjectMeta) bool {
+		_, keep := wanted[meta.Namespace]
+		return meta.Name == name && !keep && meta.Annotations["created-by"] == created["created-by"]
+	}
+	listOpts := metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", name).String()}
+
+	// The binding first: without it, the Role grants nothing.
+	bindings, err := clientset.RbacV1().RoleBindings("").List(ctx, listOpts)
+	if err != nil {
+		return fmt.Errorf("list role bindings %s: %w", name, err)
+	}
+	for i := range bindings.Items {
+		b := &bindings.Items[i]
+		if !isOurs(&b.ObjectMeta) {
+			continue
+		}
+		err := clientset.RbacV1().RoleBindings(b.Namespace).Delete(ctx, b.Name, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete role binding %s/%s: %w", b.Namespace, b.Name, err)
+		}
+		_, _ = fmt.Fprintf(stderr, "deleted RoleBinding %s/%s\n", b.Namespace, b.Name)
+	}
+
+	roles, err := clientset.RbacV1().Roles("").List(ctx, listOpts)
+	if err != nil {
+		return fmt.Errorf("list roles %s: %w", name, err)
+	}
+	for i := range roles.Items {
+		r := &roles.Items[i]
+		if !isOurs(&r.ObjectMeta) {
+			continue
+		}
+		err := clientset.RbacV1().Roles(r.Namespace).Delete(ctx, r.Name, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete role %s/%s: %w", r.Namespace, r.Name, err)
+		}
+		_, _ = fmt.Fprintf(stderr, "deleted Role %s/%s\n", r.Namespace, r.Name)
+	}
+	return nil
 }

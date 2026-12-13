@@ -74,7 +74,7 @@ This command connects to your cluster, discovers which API resources and API gro
 exist, and uses that information to generate the ClusterRole.
 With --allow-service-proxy-get the YAML contains a Role and a RoleBinding per namespace, which
 let the service account send GET requests to these Services, for example to read the
-alerts of an Alertmanager. Only GET: the API server maps the HTTP method to the verb.
+alerts of an Alertmanager. Read the README before: GET is not always a read.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
 command do that for you with --apply.
 By default it prints the YAML to stdout. With -o it writes the YAML to a file.
@@ -85,7 +85,8 @@ Flags:
                                           an aggregated API is down): that
                                           group gets no rule
       --allow-service-proxy-get service   allow GET requests to this
-                                          service (namespace/name:port,
+                                          service
+                                          (namespace/[scheme:]name[:port],
                                           for example
                                           monitoring/alertmanager:9093)
                                           via the proxy of the API server.
@@ -153,8 +154,8 @@ Flags:
                                           is down): that group gets no rule
       --allow-service-proxy-get service   with --apply: allow GET requests
                                           to this service
-                                          (namespace/name:port, for
-                                          example
+                                          (namespace/[scheme:]name[:port],
+                                          for example
                                           monitoring/alertmanager:9093)
                                           via the proxy of the API server.
                                           Repeat it for more. Only for
@@ -163,7 +164,10 @@ Flags:
       --apply                             create the ServiceAccount, the
                                           ClusterRole and the
                                           ClusterRoleBinding in the
-                                          cluster first
+                                          cluster first, and the Roles of
+                                          --allow-service-proxy-get
+                                          (deleting those of namespaces no
+                                          longer named)
       --binding-name string               name of the ClusterRoleBinding,
                                           only used with --apply (default:
                                           <sa-name>-<role-name>)
@@ -212,25 +216,37 @@ go run github.com/guettli/readonly-kubernetes-service-account@latest yaml \
 kubectl get --raw /api/v1/namespaces/monitoring/services/alertmanager:9093/proxy/api/v2/alerts
 ```
 
-* Only GET: the API server maps the HTTP method to the verb, and the Role has only `get`.
-  POST, PUT and DELETE are forbidden.
+* Only the verb `get`. The API server maps the HTTP method to the verb: POST, PUT, PATCH
+  and DELETE are forbidden. But HEAD is a `get` too, and so is a request to upgrade the
+  connection (WebSocket, HTTP/2 over cleartext): after the upgrade, the API server only
+  passes bytes, and RBAC sees nothing of them. A GET request may also carry a body.
 * The name is compared as a string, as it is in the URL: `alertmanager:9093` does not
-  allow `alertmanager` (the default port) or `http:alertmanager:9093`. Give the form
-  your clients use.
+  allow `alertmanager` (the first port of the Service) or `http:alertmanager:9093`. Give
+  the form your clients use.
 * A Role, not a rule of the ClusterRole: there, `alertmanager:9093` would allow every
   Service of that name, in every namespace.
+* The grant follows the name of the Service, not the pods behind it: who may change the
+  Service or its EndpointSlices decides where the requests go. The requests come from the
+  API server, so NetworkPolicies of the pods do not stop them.
 * Kubernetes lets you create the Role only if you may send these GET requests yourself.
+* `kubeconfig --apply` deletes the Roles and RoleBindings `<sa-name>-service-proxy-get`
+  (created by this tool) of namespaces which you no longer name. With the `yaml` command,
+  delete them yourself: `kubectl -n <namespace> delete role,rolebinding <sa-name>-service-proxy-get`.
 
 GET is not always a read. HTTP says GET should change nothing, but the Service decides.
 Allow only Services whose GET requests change nothing:
 
 | Service | GET only reads? |
 |---|---|
-| Alertmanager | yes. Silences are created with POST |
-| Prometheus | yes. The admin API (`--web.enable-admin-api`) needs POST or PUT |
-| vmalert | yes, except `/-/reload`, which only reloads the rules. `-reloadAuthKey` protects it |
-| VictoriaMetrics (single node) | no: `/api/v1/admin/tsdb/delete_series`, `/snapshot/create` and `/snapshot/delete_all` work with GET. Only with `-deleteAuthKey` and `-snapshotAuthKey` |
-| a Service of your own | only if you know that no GET request changes something |
+| Alertmanager | yes. Silences are created with POST, `/-/reload` needs POST |
+| Prometheus | yes. The admin API and `/-/reload` need POST or PUT. A GET can run an expensive query |
+| vmalert | yes, except `/-/reload`, which only reloads the rules |
+| VictoriaMetrics (single node) | no: `/api/v1/admin/tsdb/delete_series`, `/snapshot/create`, `/snapshot/delete_all` and `/internal/force_merge` work with GET |
+| a Service of your own | only if no GET request changes something, and it has no WebSocket endpoint |
+
+An auth key (like `-deleteAuthKey` of VictoriaMetrics) protects such an endpoint only if
+it comes from a Secret: the service account can read the args and the env values of every
+pod.
 
 The controller does not touch these Roles: they do not depend on the API resources of the
 cluster. Put them into git, or apply them with `kubeconfig --apply`.

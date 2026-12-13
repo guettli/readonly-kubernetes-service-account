@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -166,5 +167,43 @@ func TestApplyServiceProxyRole(t *testing.T) {
 	}
 	if binding.RoleRef.Name != "ro-sa-service-proxy-get" || binding.Subjects[0].Namespace != "ro" {
 		t.Errorf("binding %+v", binding)
+	}
+}
+
+func TestPruneServiceProxyRoles(t *testing.T) {
+	t.Parallel()
+
+	const name = "ro-sa-service-proxy-get"
+	ctx := context.Background()
+	clientset := fake.NewClientset()
+	all := map[string][]string{"monitoring": {"alertmanager:9093"}, "old": {"x:80"}}
+	roles, bindings := serviceProxyRoles(options{saName: "ro-sa", namespace: "ro", serviceProxyGet: all})
+	for i := range roles {
+		if err := applyServiceProxyRole(ctx, clientset, roles[i], bindings[i], io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Same name, not created by this tool: kept.
+	foreign := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "other"}}
+	if _, err := clientset.RbacV1().Roles("other").Create(ctx, foreign, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pruneServiceProxyRoles(ctx, clientset, name, map[string][]string{"monitoring": nil}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range []string{"monitoring", "other"} {
+		if _, err := clientset.RbacV1().Roles(ns).Get(ctx, name, metav1.GetOptions{}); err != nil {
+			t.Errorf("role in %s: %v", ns, err)
+		}
+	}
+	if _, err := clientset.RbacV1().Roles("old").Get(ctx, name, metav1.GetOptions{}); err == nil {
+		t.Error("role in old was not deleted")
+	}
+	if _, err := clientset.RbacV1().RoleBindings("old").Get(ctx, name, metav1.GetOptions{}); err == nil {
+		t.Error("role binding in old was not deleted")
+	}
+	if _, err := clientset.RbacV1().RoleBindings("monitoring").Get(ctx, name, metav1.GetOptions{}); err != nil {
+		t.Errorf("role binding in monitoring: %v", err)
 	}
 }

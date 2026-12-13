@@ -440,7 +440,7 @@ func applyResources(ctx context.Context, clientset kubernetes.Interface, opts ku
 			return err
 		}
 	}
-	return nil
+	return pruneServiceProxyRoles(ctx, clientset, serviceProxyRoleName(opts.saName), opts.serviceProxyGet, stderr)
 }
 
 // applyServiceProxyRole applies a Role of --allow-service-proxy-get and its RoleBinding
@@ -810,7 +810,7 @@ This command connects to your cluster, discovers which API resources and API gro
 exist, and uses that information to generate the ClusterRole.
 With --%s the YAML contains a Role and a RoleBinding per namespace, which
 let the service account send GET requests to these Services, for example to read the
-alerts of an Alertmanager. Only GET: the API server maps the HTTP method to the verb.
+alerts of an Alertmanager. Read the README before: GET is not always a read.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s
 command do that for you with --apply.
 By default it prints the YAML to stdout. With -o it writes the YAML to a file.
@@ -996,7 +996,8 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 	cmd.Flags().StringVar(&opts.namespace, "namespace", saNamespace, "namespace of the ServiceAccount")
 	cmd.Flags().DurationVar(&opts.duration, "duration", 0, "how long the token is valid, for example 24h. The API server may grant less")
 	cmd.Flags().BoolVar(&opts.longLived, "long-lived", false, "use a token which never expires. It is stored in a secret named <sa-name>-token")
-	cmd.Flags().BoolVar(&opts.apply, "apply", false, "create the ServiceAccount, the ClusterRole and the ClusterRoleBinding in the cluster first")
+	cmd.Flags().BoolVar(&opts.apply, "apply", false, "create the ServiceAccount, the ClusterRole and the ClusterRoleBinding in the cluster first, "+
+		"and the Roles of --"+serviceProxyGetFlag+" (deleting those of namespaces no longer named)")
 	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the ClusterRole, only used with --apply")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the ClusterRoleBinding, only used with --apply (default: <sa-name>-<role-name>)")
 	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "with --apply: "+"continue when the discovery of an API group fails (for example an aggregated API is down): that group gets no rule")
@@ -1020,7 +1021,7 @@ func resolveBindingName(saName, roleName, bindingName string) string {
 }
 
 // serviceProxyGetUsage is the help of --allow-service-proxy-get.
-const serviceProxyGetUsage = "allow GET requests to this `service` (namespace/name:port, " +
+const serviceProxyGetUsage = "allow GET requests to this `service` (namespace/[scheme:]name[:port], " +
 	"for example monitoring/alertmanager:9093) via the proxy of the API server. " +
 	"Repeat it for more. Only for Services which change nothing on GET: see the README"
 

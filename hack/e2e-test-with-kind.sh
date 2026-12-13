@@ -217,6 +217,21 @@ for denied in "get --raw $proxy_path/health/proxy/healthz" \
 	echo "ok: forbidden: kubectl $denied"
 done
 
+echo "kubeconfig --apply without --allow-service-proxy-get takes the access away"
+(
+	cd "$repo_root"
+	go run . kubeconfig --apply --duration=1h -o "$ro_kubeconfig" "$service_account_name"
+)
+if kubectl -n "$controller_namespace" get role "$service_account_name-service-proxy-get" >/dev/null 2>&1; then
+	echo "error: the Role of --allow-service-proxy-get is still there" >&2
+	exit 1
+fi
+if KUBECONFIG="$ro_kubeconfig" kubectl get --raw "$proxy_path/health:8081/proxy/healthz" >/dev/null 2>&1; then
+	echo "error: the service account may still GET /healthz of the Service" >&2
+	exit 1
+fi
+echo "ok: the access is gone"
+
 echo "Applying the old YAML again: it lacks $crd_group, the controller must add it back"
 kubectl apply -f "$actual_file"
 wait_for "the controller restored $crd_group" role_has_group "$crd_group"
