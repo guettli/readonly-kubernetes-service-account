@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -177,6 +178,9 @@ type options struct {
 	outputPath   string
 	argsComment  string
 	allowPartial bool
+	// serviceProxyGet: per namespace, the Services (as in the URL of the proxy) which
+	// the service account may send GET requests to (--allow-service-proxy-get).
+	serviceProxyGet map[string][]string
 }
 
 // kubeconfigOptions are the options of the kubeconfig subcommand.
@@ -190,6 +194,8 @@ type kubeconfigOptions struct {
 	apply        bool
 	outputPath   string
 	allowPartial bool
+	// serviceProxyGet: see options.
+	serviceProxyGet map[string][]string
 }
 
 // parsedArgs holds the options of the subcommand which the user called. Exactly one
@@ -413,10 +419,11 @@ func applyResources(ctx context.Context, clientset kubernetes.Interface, opts ku
 	}
 
 	resources := buildResources(options{
-		saName:      opts.saName,
-		namespace:   opts.namespace,
-		roleName:    opts.roleName,
-		bindingName: opts.bindingName,
+		saName:          opts.saName,
+		namespace:       opts.namespace,
+		roleName:        opts.roleName,
+		bindingName:     opts.bindingName,
+		serviceProxyGet: opts.serviceProxyGet,
 	}, rules)
 
 	if err := applyServiceAccount(ctx, clientset, resources.serviceAccount, stderr); err != nil {
@@ -425,7 +432,33 @@ func applyResources(ctx context.Context, clientset kubernetes.Interface, opts ku
 	if err := applyClusterRole(ctx, clientset, resources.clusterRole, stderr); err != nil {
 		return err
 	}
-	return applyClusterRoleBinding(ctx, clientset, resources.clusterRoleBinding, stderr)
+	if err := applyClusterRoleBinding(ctx, clientset, resources.clusterRoleBinding, stderr); err != nil {
+		return err
+	}
+	for i, role := range resources.roles {
+		if err := applyServiceProxyRole(ctx, clientset, role, resources.roleBindings[i], stderr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyServiceProxyRole applies a Role of --allow-service-proxy-get and its RoleBinding
+// (server-side apply). Kubernetes allows it only if you may send GET requests to these
+// Services yourself.
+func applyServiceProxyRole(ctx context.Context, clientset kubernetes.Interface, role *rbacv1.Role,
+	binding *rbacv1.RoleBinding, stderr io.Writer,
+) error {
+	opts := metav1.ApplyOptions{FieldManager: fieldManager, Force: true}
+	if _, err := clientset.RbacV1().Roles(role.Namespace).Apply(ctx, roleApplyConfig(role), opts); err != nil {
+		return fmt.Errorf("apply role %s/%s: %w", role.Namespace, role.Name, err)
+	}
+	_, _ = fmt.Fprintf(stderr, "applied Role %s/%s\n", role.Namespace, role.Name)
+	if _, err := clientset.RbacV1().RoleBindings(binding.Namespace).Apply(ctx, roleBindingApplyConfig(binding), opts); err != nil {
+		return fmt.Errorf("apply role binding %s/%s: %w", binding.Namespace, binding.Name, err)
+	}
+	_, _ = fmt.Fprintf(stderr, "applied RoleBinding %s/%s\n", binding.Namespace, binding.Name)
+	return nil
 }
 
 func applyServiceAccount(ctx context.Context, clientset kubernetes.Interface, sa *corev1.ServiceAccount, stderr io.Writer) error {
@@ -694,9 +727,16 @@ func formatArgsComment(cmd *cobra.Command) string {
 		{name: "namespace"},
 		{name: "role-name"},
 		{name: "binding-name"},
+		{name: serviceProxyGetFlag},
 	} {
 		flag := cmd.Flags().Lookup(item.name)
 		if flag == nil || !flag.Changed {
+			continue
+		}
+		if array, ok := flag.Value.(pflag.SliceValue); ok {
+			for _, v := range array.GetSlice() {
+				values = append(values, "--"+item.name, shellQuote(v))
+			}
 			continue
 		}
 		values = append(values, "--"+item.name)
@@ -768,6 +808,9 @@ are left out. In every API group, resources which hold credentials are left out:
 secrets, kubeconfigs, and all with "token" in the name (like Rancher's tokens).
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
+With --%s the YAML contains a Role and a RoleBinding per namespace, which
+let the service account send GET requests to these Services, for example to read the
+alerts of an Alertmanager. Only GET: the API server maps the HTTP method to the verb.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the %s
 command do that for you with --apply.
 By default it prints the YAML to stdout. With -o it writes the YAML to a file.
@@ -778,7 +821,7 @@ Flags:
 Example:
 
   %s %s -o ro-sa.yaml ro-sa
-`, cmd.Root().Name(), cmd.Name(), kubeconfigCmdName,
+`, cmd.Root().Name(), cmd.Name(), serviceProxyGetFlag, kubeconfigCmdName,
 		strings.TrimRight(cmd.Flags().FlagUsagesWrapped(80), "\n"),
 		cmd.Root().Name(), cmd.Name())
 }
@@ -884,6 +927,7 @@ func newRootCmd(runYAMLCmd func(options) error, runKubeconfigCmd func(kubeconfig
 
 func newYAMLCmd(run func(options) error) *cobra.Command {
 	opts := options{}
+	var serviceProxyGet []string
 	cmd := &cobra.Command{
 		Use:           yamlCmdName + " [flags] <sa-name>",
 		Short:         "Print the YAML for the ServiceAccount, the ClusterRole and the binding.",
@@ -894,6 +938,10 @@ func newYAMLCmd(run func(options) error) *cobra.Command {
 			opts.saName = args[0]
 			opts.bindingName = resolveBindingName(opts.saName, opts.roleName, opts.bindingName)
 			opts.argsComment = formatArgsComment(cmd)
+			var err error
+			if opts.serviceProxyGet, err = parseServiceProxyGet(serviceProxyGet); err != nil {
+				return err
+			}
 			if run == nil {
 				return errors.New("no handler for the yaml command")
 			}
@@ -906,6 +954,7 @@ func newYAMLCmd(run func(options) error) *cobra.Command {
 	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the generated ClusterRole")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the generated ClusterRoleBinding (default: <sa-name>-<role-name>)")
 	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "continue when the discovery of an API group fails (for example an aggregated API is down): that group gets no rule")
+	cmd.Flags().StringArrayVar(&serviceProxyGet, serviceProxyGetFlag, nil, serviceProxyGetUsage)
 
 	cmd.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
 		_, _ = fmt.Fprint(cmd.ErrOrStderr(), yamlUsageText(cmd))
@@ -916,6 +965,7 @@ func newYAMLCmd(run func(options) error) *cobra.Command {
 
 func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 	opts := kubeconfigOptions{}
+	var serviceProxyGet []string
 	cmd := &cobra.Command{
 		Use:           kubeconfigCmdName + " [flags] <sa-name>",
 		Short:         "Create a kubeconfig which uses the service account.",
@@ -927,6 +977,13 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 			opts.bindingName = resolveBindingName(opts.saName, opts.roleName, opts.bindingName)
 			if !opts.longLived && opts.duration <= 0 {
 				return errors.New("--duration must be positive")
+			}
+			if len(serviceProxyGet) > 0 && !opts.apply {
+				return fmt.Errorf("--%s needs --apply", serviceProxyGetFlag)
+			}
+			var err error
+			if opts.serviceProxyGet, err = parseServiceProxyGet(serviceProxyGet); err != nil {
+				return err
 			}
 			if run == nil {
 				return errors.New("no handler for the kubeconfig command")
@@ -943,6 +1000,7 @@ func newKubeconfigCmd(run func(kubeconfigOptions) error) *cobra.Command {
 	cmd.Flags().StringVar(&opts.roleName, "role-name", defaultRoleName, "name of the ClusterRole, only used with --apply")
 	cmd.Flags().StringVar(&opts.bindingName, "binding-name", "", "name of the ClusterRoleBinding, only used with --apply (default: <sa-name>-<role-name>)")
 	cmd.Flags().BoolVar(&opts.allowPartial, "allow-partial", false, "with --apply: "+"continue when the discovery of an API group fails (for example an aggregated API is down): that group gets no rule")
+	cmd.Flags().StringArrayVar(&serviceProxyGet, serviceProxyGetFlag, nil, "with --apply: "+serviceProxyGetUsage)
 
 	cmd.MarkFlagsMutuallyExclusive("duration", "long-lived")
 	cmd.MarkFlagsOneRequired("duration", "long-lived")
@@ -961,16 +1019,25 @@ func resolveBindingName(saName, roleName, bindingName string) string {
 	return saName + "-" + roleName
 }
 
+// serviceProxyGetUsage is the help of --allow-service-proxy-get.
+const serviceProxyGetUsage = "allow GET requests to this `service` (namespace/name:port, " +
+	"for example monitoring/alertmanager:9093) via the proxy of the API server. " +
+	"Repeat it for more. Only for Services which change nothing on GET: see the README"
+
 // clusterResources are the objects which this tool creates.
 type clusterResources struct {
 	serviceAccount     *corev1.ServiceAccount
 	clusterRole        *rbacv1.ClusterRole
 	clusterRoleBinding *rbacv1.ClusterRoleBinding
+	// roles and roleBindings of --allow-service-proxy-get, one of each per namespace,
+	// in the same order.
+	roles        []*rbacv1.Role
+	roleBindings []*rbacv1.RoleBinding
 }
 
 // objects returns the resources in the order in which they get written to the YAML.
 func (r clusterResources) objects() []any {
-	objects := make([]any, 0, 3)
+	objects := make([]any, 0, 3+2*len(r.roles))
 	if r.serviceAccount != nil {
 		objects = append(objects, r.serviceAccount)
 	}
@@ -980,11 +1047,17 @@ func (r clusterResources) objects() []any {
 	if r.clusterRoleBinding != nil {
 		objects = append(objects, r.clusterRoleBinding)
 	}
+	for i := range r.roles {
+		objects = append(objects, r.roles[i], r.roleBindings[i])
+	}
 	return objects
 }
 
 func buildResources(opts options, rules []rbacv1.PolicyRule) clusterResources {
+	roles, roleBindings := serviceProxyRoles(opts)
 	return clusterResources{
+		roles:        roles,
+		roleBindings: roleBindings,
 		serviceAccount: &corev1.ServiceAccount{
 			TypeMeta: metav1.TypeMeta{
 				APIVersion: "v1",

@@ -72,22 +72,36 @@ are left out. In every API group, resources which hold credentials are left out:
 secrets, kubeconfigs, and all with "token" in the name (like Rancher's tokens).
 This command connects to your cluster, discovers which API resources and API groups
 exist, and uses that information to generate the ClusterRole.
+With --allow-service-proxy-get the YAML contains a Role and a RoleBinding per namespace, which
+let the service account send GET requests to these Services, for example to read the
+alerts of an Alertmanager. Only GET: the API server maps the HTTP method to the verb.
 It changes nothing in the cluster. Apply the YAML with kubectl, or let the kubeconfig
 command do that for you with --apply.
 By default it prints the YAML to stdout. With -o it writes the YAML to a file.
 
 Flags:
-      --allow-partial         continue when the discovery of an API group
-                              fails (for example an aggregated API is
-                              down): that group gets no rule
-      --binding-name string   name of the generated ClusterRoleBinding
-                              (default: <sa-name>-<role-name>)
-  -h, --help                  help for yaml
-      --namespace string      namespace for the ServiceAccount subject
-                              (default "default")
-  -o, --output string         write YAML to file instead of stdout
-      --role-name string      name of the generated ClusterRole (default
-                              "read-all-except-secrets")
+      --allow-partial                     continue when the discovery of
+                                          an API group fails (for example
+                                          an aggregated API is down): that
+                                          group gets no rule
+      --allow-service-proxy-get service   allow GET requests to this
+                                          service (namespace/name:port,
+                                          for example
+                                          monitoring/alertmanager:9093)
+                                          via the proxy of the API server.
+                                          Repeat it for more. Only for
+                                          Services which change nothing on
+                                          GET: see the README
+      --binding-name string               name of the generated
+                                          ClusterRoleBinding (default:
+                                          <sa-name>-<role-name>)
+  -h, --help                              help for yaml
+      --namespace string                  namespace for the ServiceAccount
+                                          subject (default "default")
+  -o, --output string                     write YAML to file instead of stdout
+      --role-name string                  name of the generated
+                                          ClusterRole (default
+                                          "read-all-except-secrets")
 
 Example:
 
@@ -133,24 +147,40 @@ The service account must exist in the cluster, unless you use --apply.
 You have to say how long the token is valid: --duration or --long-lived.
 
 Flags:
-      --allow-partial         with --apply: continue when the discovery of
-                              an API group fails (for example an
-                              aggregated API is down): that group gets no rule
-      --apply                 create the ServiceAccount, the ClusterRole
-                              and the ClusterRoleBinding in the cluster first
-      --binding-name string   name of the ClusterRoleBinding, only used
-                              with --apply (default: <sa-name>-<role-name>)
-      --duration duration     how long the token is valid, for example
-                              24h. The API server may grant less
-  -h, --help                  help for kubeconfig
-      --long-lived            use a token which never expires. It is
-                              stored in a secret named <sa-name>-token
-      --namespace string      namespace of the ServiceAccount (default
-                              "default")
-  -o, --output string         write kubeconfig to file (mode 0600) instead
-                              of stdout
-      --role-name string      name of the ClusterRole, only used with
-                              --apply (default "read-all-except-secrets")
+      --allow-partial                     with --apply: continue when the
+                                          discovery of an API group fails
+                                          (for example an aggregated API
+                                          is down): that group gets no rule
+      --allow-service-proxy-get service   with --apply: allow GET requests
+                                          to this service
+                                          (namespace/name:port, for
+                                          example
+                                          monitoring/alertmanager:9093)
+                                          via the proxy of the API server.
+                                          Repeat it for more. Only for
+                                          Services which change nothing on
+                                          GET: see the README
+      --apply                             create the ServiceAccount, the
+                                          ClusterRole and the
+                                          ClusterRoleBinding in the
+                                          cluster first
+      --binding-name string               name of the ClusterRoleBinding,
+                                          only used with --apply (default:
+                                          <sa-name>-<role-name>)
+      --duration duration                 how long the token is valid, for
+                                          example 24h. The API server may
+                                          grant less
+  -h, --help                              help for kubeconfig
+      --long-lived                        use a token which never expires.
+                                          It is stored in a secret named
+                                          <sa-name>-token
+      --namespace string                  namespace of the ServiceAccount
+                                          (default "default")
+  -o, --output string                     write kubeconfig to file (mode
+                                          0600) instead of stdout
+      --role-name string                  name of the ClusterRole, only
+                                          used with --apply (default
+                                          "read-all-except-secrets")
 
 Examples:
 
@@ -161,6 +191,49 @@ Examples:
   readonly-kubernetes-service-account kubeconfig --apply --long-lived -o ro-sa.kubeconfig ro-sa
 ```
 <!-- kubeconfig-usage:end -->
+
+## Reading the API of a Service: --allow-service-proxy-get
+
+Some things you want to read are not Kubernetes objects: the alerts of an Alertmanager, the
+rules of vmalert or Prometheus. They are behind the proxy of the API server
+(`services/proxy`), which the ClusterRole leaves out: in general a proxy request can do
+anything the Service does.
+
+With `--allow-service-proxy-get` the `yaml` command (and `kubeconfig --apply`) adds a Role
+and a RoleBinding named `<sa-name>-service-proxy-get` to the namespace of each Service.
+They let the service account send GET requests to exactly these Services:
+
+```bash
+go run github.com/guettli/readonly-kubernetes-service-account@latest yaml \
+    --allow-service-proxy-get monitoring/alertmanager:9093 \
+    --allow-service-proxy-get monitoring/vmalert:8880 \
+    -o ro-sa.yaml ro-sa
+
+kubectl get --raw /api/v1/namespaces/monitoring/services/alertmanager:9093/proxy/api/v2/alerts
+```
+
+* Only GET: the API server maps the HTTP method to the verb, and the Role has only `get`.
+  POST, PUT and DELETE are forbidden.
+* The name is compared as a string, as it is in the URL: `alertmanager:9093` does not
+  allow `alertmanager` (the default port) or `http:alertmanager:9093`. Give the form
+  your clients use.
+* A Role, not a rule of the ClusterRole: there, `alertmanager:9093` would allow every
+  Service of that name, in every namespace.
+* Kubernetes lets you create the Role only if you may send these GET requests yourself.
+
+GET is not always a read. HTTP says GET should change nothing, but the Service decides.
+Allow only Services whose GET requests change nothing:
+
+| Service | GET only reads? |
+|---|---|
+| Alertmanager | yes. Silences are created with POST |
+| Prometheus | yes. The admin API (`--web.enable-admin-api`) needs POST or PUT |
+| vmalert | yes, except `/-/reload`, which only reloads the rules. `-reloadAuthKey` protects it |
+| VictoriaMetrics (single node) | no: `/api/v1/admin/tsdb/delete_series`, `/snapshot/create` and `/snapshot/delete_all` work with GET. Only with `-deleteAuthKey` and `-snapshotAuthKey` |
+| a Service of your own | only if you know that no GET request changes something |
+
+The controller does not touch these Roles: they do not depend on the API resources of the
+cluster. Put them into git, or apply them with `kubeconfig --apply`.
 
 ## The controller command
 
